@@ -224,17 +224,22 @@ void ass_stripe_pack16_wasm(uint8_t *restrict dst, ptrdiff_t dst_stride,
     }
 }
 
-// shrink_func over an i32x4 lane group (intermediates exceed int16 range)
-static inline v128_t shrink4(v128_t p1p, v128_t p1n, v128_t z0p,
-                             v128_t z0n, v128_t n1p, v128_t n1n)
+// (a + b) >> 1 over u16x8, without the carry out of 16 bits
+static inline v128_t half_sum_w(v128_t a, v128_t b)
 {
-    v128_t r = wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_add(p1p, p1n),
-                                             wasm_i32x4_add(n1p, n1n)), 1);
-    r = wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_add(r, z0p), z0n), 1);
-    r = wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_add(r, p1n), n1p), 1);
-    r = wasm_i32x4_add(wasm_i32x4_add(wasm_i32x4_add(r, z0p), z0n),
-                       wasm_i32x4_splat(2));
-    return wasm_i32x4_shr(r, 2);
+    return wasm_i16x8_add(wasm_v128_and(a, b), wasm_u16x8_shr(wasm_v128_xor(a, b), 1));
+}
+
+// shrink_func over u16x8, for pixels up to 0x4000
+static inline v128_t shrink8_w(v128_t p1p, v128_t p1n, v128_t z0p,
+                               v128_t z0n, v128_t n1p, v128_t n1n)
+{
+    v128_t outer = wasm_i16x8_add(p1p, n1n);
+    v128_t inner = wasm_i16x8_add(p1n, n1p);
+    v128_t center = wasm_i16x8_add(z0p, z0n);
+    v128_t r = half_sum_w(half_sum_w(outer, inner), center);
+    r = half_sum_w(half_sum_w(r, inner), center);
+    return wasm_u16x8_shr(wasm_i16x8_add(r, wasm_i16x8_splat(1)), 1);
 }
 
 void ass_shrink_vert16_wasm(int16_t *restrict dst, const int16_t *restrict src,
@@ -243,21 +248,17 @@ void ass_shrink_vert16_wasm(int16_t *restrict dst, const int16_t *restrict src,
     size_t dst_height = (src_height + 5) >> 1;
     size_t step = SW * src_height;
     for (size_t x = 0; x < src_width; x += SW) {
+        // The last 4 rows stay in registers
+        v128_t p1p = wasm_i16x8_splat(0), p1n = p1p, z0p = p1p, z0n = p1p;
         size_t offs = 0;
         for (size_t y = 0; y < dst_height; y++) {
-            v128_t p1p = wasm_v128_load(get_line_w(src, offs - 4 * SW, step));
-            v128_t p1n = wasm_v128_load(get_line_w(src, offs - 3 * SW, step));
-            v128_t z0p = wasm_v128_load(get_line_w(src, offs - 2 * SW, step));
-            v128_t z0n = wasm_v128_load(get_line_w(src, offs - 1 * SW, step));
-            v128_t n1p = wasm_v128_load(get_line_w(src, offs - 0 * SW, step));
-            v128_t n1n = wasm_v128_load(get_line_w(src, offs + 1 * SW, step));
-            v128_t lo = shrink4(wasm_i32x4_extend_low_i16x8(p1p), wasm_i32x4_extend_low_i16x8(p1n),
-                                wasm_i32x4_extend_low_i16x8(z0p), wasm_i32x4_extend_low_i16x8(z0n),
-                                wasm_i32x4_extend_low_i16x8(n1p), wasm_i32x4_extend_low_i16x8(n1n));
-            v128_t hi = shrink4(wasm_i32x4_extend_high_i16x8(p1p), wasm_i32x4_extend_high_i16x8(p1n),
-                                wasm_i32x4_extend_high_i16x8(z0p), wasm_i32x4_extend_high_i16x8(z0n),
-                                wasm_i32x4_extend_high_i16x8(n1p), wasm_i32x4_extend_high_i16x8(n1n));
-            wasm_v128_store(dst, wasm_i16x8_narrow_i32x4(lo, hi));
+            v128_t n1p = wasm_v128_load(get_line_w(src, offs, step));
+            v128_t n1n = wasm_v128_load(get_line_w(src, offs + SW, step));
+            wasm_v128_store(dst, shrink8_w(p1p, p1n, z0p, z0n, n1p, n1n));
+            p1p = z0p;
+            p1n = z0n;
+            z0p = n1p;
+            z0n = n1n;
             dst  += SW;
             offs += 2 * SW;
         }
@@ -401,47 +402,37 @@ void ass_blur_small16_wasm(uint8_t *restrict dst, ptrdiff_t dst_stride,
     }
 }
 
-// Interleave the two tap vectors: [a0, b0, a1, b1, ...] so the lanes of one
-// i32x4.dot_i16x8 compute a[k] * p + b[k] * p.
-static inline v128_t interleave_lo_i16(v128_t a, v128_t b)
+static inline __attribute__((always_inline))
+v128_t blur_vert_row(const int16_t *src, size_t offs, size_t step, v128_t weight,
+                     const v128_t *coeff, const int n, const bool inside)
 {
-    return wasm_i16x8_shuffle(a, b, 0, 8, 1, 9, 2, 10, 3, 11);
+#define LINE(k) \
+    wasm_v128_load(inside ? src + offs - (k) * SW : get_line_w(src, offs - (k) * SW, step))
+    FilterSum sum = filter_center(LINE(n), weight);
+    for (int i = 1; i <= n; i++)
+        sum = filter_pair(sum, LINE(n + i), LINE(n - i), coeff[i - 1]);
+#undef LINE
+    return filter_result(sum);
 }
 
-static inline v128_t interleave_hi_i16(v128_t a, v128_t b)
-{
-    return wasm_i16x8_shuffle(a, b, 4, 12, 5, 13, 6, 14, 7, 15);
-}
-
-static inline void blur_vert_wasm(int16_t *restrict dst, const int16_t *restrict src,
-                                  size_t src_width, size_t src_height,
-                                  const int16_t *restrict param, const int n)
+static inline __attribute__((always_inline))
+void blur_vert_wasm(int16_t *restrict dst, const int16_t *restrict src,
+                    size_t src_width, size_t src_height,
+                    const int16_t *restrict param, const int n)
 {
     size_t dst_height = src_height + 2 * n;
     size_t step = SW * src_height;
+    v128_t weight = filter_center_weight(param, n), coeff[8];
+    for (int i = 0; i < n; i++)
+        coeff[i] = wasm_i16x8_splat(param[i]);
     for (size_t x = 0; x < src_width; x += SW) {
-        size_t offs = 0;
         for (size_t y = 0; y < dst_height; y++) {
-            v128_t acc_lo = wasm_i32x4_splat(0x8000);
-            v128_t acc_hi = acc_lo;
-            v128_t center = wasm_v128_load(get_line_w(src, offs - n * SW, step));
-            for (int i = n; i > 0; i--) {
-                v128_t l1 = wasm_v128_load(get_line_w(src, offs - (n + i) * SW, step));
-                v128_t l2 = wasm_v128_load(get_line_w(src, offs - (n - i) * SW, step));
-                v128_t pv = wasm_i16x8_splat(param[i - 1]);
-                v128_t d1 = wasm_i16x8_sub(l1, center);
-                v128_t d2 = wasm_i16x8_sub(l2, center);
-                acc_lo = wasm_i32x4_add(acc_lo, wasm_i32x4_dot_i16x8(
-                             interleave_lo_i16(d1, d2), pv));
-                acc_hi = wasm_i32x4_add(acc_hi, wasm_i32x4_dot_i16x8(
-                             interleave_hi_i16(d1, d2), pv));
-            }
-            // dst[k] = center[k] + (acc[k] >> 16)
-            v128_t lo = wasm_i32x4_add(wasm_i32x4_extend_low_i16x8(center), wasm_i32x4_shr(acc_lo, 16));
-            v128_t hi = wasm_i32x4_add(wasm_i32x4_extend_high_i16x8(center), wasm_i32x4_shr(acc_hi, 16));
-            wasm_v128_store(dst, wasm_i16x8_narrow_i32x4(lo, hi));
-            dst  += SW;
-            offs += SW;
+            // Rows with every tap inside the bitmap need no bounds checks
+            v128_t v = y >= 2 * n && y < src_height ?
+                blur_vert_row(src, y * SW, step, weight, coeff, n, true) :
+                blur_vert_row(src, y * SW, step, weight, coeff, n, false);
+            wasm_v128_store(dst, v);
+            dst += SW;
         }
         src += step;
     }
@@ -497,19 +488,6 @@ v128_t hwindow(v128_t lo, v128_t hi, int k)
     }
 }
 
-// shrink_func on an i32x4 lane group (intermediates exceed int16 range)
-static inline v128_t hshrink4(v128_t p1p, v128_t p1n, v128_t z0p,
-                              v128_t z0n, v128_t n1p, v128_t n1n)
-{
-    v128_t r = wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_add(p1p, p1n),
-                                             wasm_i32x4_add(n1p, n1n)), 1);
-    r = wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_add(r, z0p), z0n), 1);
-    r = wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_add(r, p1n), n1p), 1);
-    r = wasm_i32x4_add(wasm_i32x4_add(wasm_i32x4_add(r, z0p), z0n),
-                       wasm_i32x4_splat(2));
-    return wasm_i32x4_shr(r, 2);
-}
-
 void ass_shrink_horz16_wasm(int16_t *restrict dst, const int16_t *restrict src,
                             size_t src_width, size_t src_height)
 {
@@ -538,13 +516,7 @@ void ass_shrink_horz16_wasm(int16_t *restrict dst, const int16_t *restrict src,
             v128_t z0n = wasm_i16x8_shuffle(odd_lo, vc, 1, 2, 3, 4, 5, 6, 7, 13);
             v128_t n1n = wasm_i16x8_shuffle(odd_lo, vc, 2, 3, 4, 5, 6, 7, 13, 15);
 
-            v128_t lo = hshrink4(wasm_i32x4_extend_low_i16x8(p1p), wasm_i32x4_extend_low_i16x8(p1n),
-                                 wasm_i32x4_extend_low_i16x8(z0p), wasm_i32x4_extend_low_i16x8(z0n),
-                                 wasm_i32x4_extend_low_i16x8(n1p), wasm_i32x4_extend_low_i16x8(n1n));
-            v128_t hi = hshrink4(wasm_i32x4_extend_high_i16x8(p1p), wasm_i32x4_extend_high_i16x8(p1n),
-                                 wasm_i32x4_extend_high_i16x8(z0p), wasm_i32x4_extend_high_i16x8(z0n),
-                                 wasm_i32x4_extend_high_i16x8(n1p), wasm_i32x4_extend_high_i16x8(n1n));
-            wasm_v128_store(dst, wasm_i16x8_narrow_i32x4(lo, hi));
+            wasm_v128_store(dst, shrink8_w(p1p, p1n, z0p, z0n, n1p, n1n));
 
             dst  += HSW;
             offs += HSW;
@@ -621,17 +593,9 @@ void ass_expand_horz16_wasm(int16_t *restrict dst, const int16_t *restrict src,
 // Tap pair n +- i with coefficient param[i - 1]. Spelled out for each i rather
 // than looped over, so that with n constant (blur_horz_wasm() is always
 // inlined) every HTAP() is a fixed shuffle without relying on loop unrolling.
-// The wrapping i16 sub matches the scalar (int16_t)(ptr[..] - ptr[k-n]).
-#define HTAP_PAIR(i)                                                         \
-    if ((i) <= n) {                                                          \
-        v128_t d1 = wasm_i16x8_sub(HTAP(n + (i)), center);                   \
-        v128_t d2 = wasm_i16x8_sub(HTAP(n - (i)), center);                   \
-        v128_t pv = wasm_i16x8_splat(param[(i) - 1]);                        \
-        acc_lo = wasm_i32x4_add(acc_lo, wasm_i32x4_dot_i16x8(                \
-                     interleave_lo_i16(d1, d2), pv));                        \
-        acc_hi = wasm_i32x4_add(acc_hi, wasm_i32x4_dot_i16x8(                \
-                     interleave_hi_i16(d1, d2), pv));                        \
-    }
+#define HTAP_PAIR(i) \
+    if ((i) <= n) \
+        sum = filter_pair(sum, HTAP(n + (i)), HTAP(n - (i)), coeff[(i) - 1]);
 
 static inline __attribute__((always_inline))
 void blur_horz_wasm(int16_t *restrict dst, const int16_t *restrict src,
@@ -641,28 +605,33 @@ void blur_horz_wasm(int16_t *restrict dst, const int16_t *restrict src,
     size_t dst_width = src_width + 2 * n;
     size_t size = ((src_width + 7) & ~(size_t)7) * src_height;
     size_t step = HSW * src_height;
+    v128_t weight = filter_center_weight(param, n), coeff[8];
+    for (int i = 0; i < n; i++)
+        coeff[i] = wasm_i16x8_splat(param[i]);
 
     size_t offs = 0;
     for (size_t x = 0; x < dst_width; x += HSW) {
+        // taps span ptr[-2n..7], a stripe outside the bitmap stays on the zero line
+        bool has_a = offs - 2 * step < size, has_b = offs - step < size, has_c = offs < size;
+        const int16_t *pa = has_a ? src + offs - 2 * step : hzero_line;
+        const int16_t *pb = has_b ? src + offs - step : hzero_line;
+        const int16_t *pc = has_c ? src + offs : hzero_line;
         for (size_t y = 0; y < src_height; y++) {
-            // taps span ptr[-2n..7]
-            v128_t a = 2 * n > HSW ? hload_line(src, offs - 2 * step, size) : wasm_i16x8_splat(0);
-            v128_t b = hload_line(src, offs - 1 * step, size);
-            v128_t c = hload_line(src, offs - 0 * step, size);
+            v128_t a = 2 * n > HSW ? wasm_v128_load(pa) : wasm_i16x8_splat(0);
+            v128_t b = wasm_v128_load(pb);
+            v128_t c = wasm_v128_load(pc);
 
-            v128_t acc_lo = wasm_i32x4_splat(0x8000);
-            v128_t acc_hi = acc_lo;
-            v128_t center = HTAP(n);
+            FilterSum sum = filter_center(HTAP(n), weight);
             HTAP_PAIR(8) HTAP_PAIR(7) HTAP_PAIR(6) HTAP_PAIR(5)
             HTAP_PAIR(4) HTAP_PAIR(3) HTAP_PAIR(2) HTAP_PAIR(1)
-            // dst[k] = ptr[k-n] + (acc[k] >> 16)
-            v128_t lo = wasm_i32x4_add(wasm_i32x4_extend_low_i16x8(center), wasm_i32x4_shr(acc_lo, 16));
-            v128_t hi = wasm_i32x4_add(wasm_i32x4_extend_high_i16x8(center), wasm_i32x4_shr(acc_hi, 16));
-            wasm_v128_store(dst, wasm_i16x8_narrow_i32x4(lo, hi));
+            wasm_v128_store(dst, filter_result(sum));
 
-            dst  += HSW;
-            offs += HSW;
+            dst += HSW;
+            pa += has_a * HSW;
+            pb += has_b * HSW;
+            pc += has_c * HSW;
         }
+        offs += step;
     }
 }
 #undef HTAP_PAIR

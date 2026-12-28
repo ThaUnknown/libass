@@ -350,6 +350,7 @@ error:
 
     info->families = info->fullnames = NULL;
     info->n_family = info->n_fullname = 0;
+    info->postscript_name = NULL;
 
     return false;
 }
@@ -380,7 +381,8 @@ static void free_font_info(ASS_FontProviderMetaData *meta)
  * \param meta basic metadata of the font
  * \param path path to the font file, or NULL
  * \param index face index inside the file (-1 to look up by PostScript name)
- * \param data private data for the font
+ * \param data private data for the font; ownership is taken regardless
+ *             of the result (released via destroy_font on failure)
  * \return success
  */
 bool
@@ -452,9 +454,12 @@ ass_font_provider_add_font(ASS_FontProvider *provider,
 
     // check size
     if (selector->n_font >= selector->alloc_font) {
-        selector->alloc_font = FFMAX(1, 2 * selector->alloc_font);
-        selector->font_infos = realloc(selector->font_infos,
-                selector->alloc_font * sizeof(ASS_FontInfo));
+        if (selector->alloc_font > INT_MAX / 2)
+            goto error;
+        int alloc_font = FFMAX(1, 2 * selector->alloc_font);
+        if (!ASS_REALLOC_ARRAY(selector->font_infos, alloc_font))
+            goto error;
+        selector->alloc_font = alloc_font;
     }
 
     // copy over metadata
@@ -1004,7 +1009,6 @@ static void process_fontdata(ASS_FontProvider *priv, int idx)
         if (!ass_font_provider_add_font(priv, &info, NULL, face_index, ft)) {
             ass_msg(library, MSGL_WARN, "Failed to add embedded font '%s'",
                     name);
-            free(ft);
         }
 
         free_font_info(&info);

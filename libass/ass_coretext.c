@@ -57,9 +57,18 @@ static char *cfstr2buf(CFStringRef string)
     } else {
         size_t len = CFStringGetLength(string);
         CFIndex buf_len = CFStringGetMaximumSizeForEncoding(len, encoding);
+        if (buf_len < 0)
+            return NULL;
+        // CFStringGetMaximumSizeForEncoding excludes the terminating NUL,
+        // which must still fit into the buffer given to CFStringGetCString
+        buf_len++;
         char *buf = malloc(buf_len);
-        if (buf)
-            CFStringGetCString(string, buf, buf_len, encoding);
+        if (!buf)
+            return NULL;
+        if (!CFStringGetCString(string, buf, buf_len, encoding)) {
+            free(buf);
+            return NULL;
+        }
         return buf;
     }
 }
@@ -274,7 +283,8 @@ static char *get_fallback(void *priv, ASS_Library *lib,
         return NULL;
     }
 
-    CTFontRef fb = CTFontCreateForString(font, r, CFRangeMake(0, 1));
+    CTFontRef fb = CTFontCreateForString(font, r,
+                                         CFRangeMake(0, CFStringGetLength(r)));
     CFRelease(font);
     CFRelease(r);
     if (!fb)

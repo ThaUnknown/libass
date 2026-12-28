@@ -156,6 +156,10 @@ static bool composite_key_move(void *dst, void *src)
     CompositeHashKey *d = dst, *s = src;
     if (d) {
         *d = *s;
+        d->bitmaps = ass_realloc_array(NULL, s->bitmap_count, sizeof(BitmapRef));
+        if (!d->bitmaps)
+            return false;
+        memcpy(d->bitmaps, s->bitmaps, s->bitmap_count * sizeof(BitmapRef));
         for (size_t i = 0; i < d->bitmap_count; i++) {
             ass_cache_inc_ref(d->bitmaps[i].bm);
             ass_cache_inc_ref(d->bitmaps[i].bm_o);
@@ -163,7 +167,6 @@ static bool composite_key_move(void *dst, void *src)
         return true;
     }
 
-    free(s->bitmaps);
     return true;
 }
 
@@ -413,7 +416,6 @@ typedef struct cache_item {
 } CacheItem;
 
 struct cache {
-    unsigned buckets;
     CacheItem *_Atomic *map;
     CacheItem *queue_first, **queue_last;
 
@@ -435,6 +437,7 @@ struct cache_client {
 #endif
 };
 
+#define CACHE_BUCKETS 0x10000
 #define CACHE_ALIGN 8
 #define CACHE_ITEM_SIZE ((sizeof(CacheItem) + (CACHE_ALIGN - 1)) & ~(CACHE_ALIGN - 1))
 
@@ -455,17 +458,16 @@ Cache *ass_cache_create(const CacheDesc *desc)
     Cache *cache = calloc(1, sizeof(*cache));
     if (!cache)
         return NULL;
-    cache->buckets = 0xFFFF;
     cache->queue_last = &cache->queue_first;
     cache->desc = desc;
-    cache->map = calloc(cache->buckets, sizeof(CacheItem *));
+    cache->map = calloc(CACHE_BUCKETS, sizeof(CacheItem *));
     if (!cache->map) {
         free(cache);
         return NULL;
     }
 
 #if ENABLE_THREADS
-    for (size_t i = 0; i < cache->buckets; i++)
+    for (size_t i = 0; i < CACHE_BUCKETS; i++)
         atomic_init(&cache->map[i], NULL);
 
     atomic_init(&cache->cache_size, 0);
@@ -558,7 +560,7 @@ void *ass_cache_get(Cache *cache, CacheClient *client, void *key, void *priv)
     const CacheDesc *desc = cache->desc;
     size_t key_offs = CACHE_ITEM_SIZE + align_cache(desc->value_size);
     ass_hashcode hash = desc->hash_func(key, ASS_HASH_INIT);
-    unsigned bucket = hash % cache->buckets;
+    unsigned bucket = hash % CACHE_BUCKETS;
 
     CacheItem *_Atomic *bucketptr = &cache->map[bucket];
     CacheItem *stop_at = NULL;
@@ -796,7 +798,7 @@ void ass_cache_cut(Cache *cache, size_t max_size)
 
 void ass_cache_empty(Cache *cache)
 {
-    for (int i = 0; i < cache->buckets; i++) {
+    for (int i = 0; i < CACHE_BUCKETS; i++) {
         CacheItem *item = atomic_load_explicit(&cache->map[i], memory_order_relaxed);
         while (item) {
             ASS_ASSERT2(item->queue_prev || !item->queue_next);

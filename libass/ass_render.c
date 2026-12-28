@@ -2913,7 +2913,7 @@ ass_render_event(RenderContext *state, EventImages *event_images)
     ASS_Event *event = event_images->event;
 
     ASS_Renderer *render_priv = state->renderer;
-    if (event->Style >= render_priv->track->n_styles) {
+    if (event->Style < 0 || event->Style >= render_priv->track->n_styles) {
         ass_msg(render_priv->library, MSGL_WARN, "No style found");
         return false;
     }

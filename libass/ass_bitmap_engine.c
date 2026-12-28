@@ -20,6 +20,7 @@
 #include "ass_compat.h"
 
 #include <stdbool.h>
+#include <string.h>
 
 #include "ass_bitmap_engine.h"
 #include "x86/cpuid.h"
@@ -286,6 +287,117 @@ void ass_expand_vert16_wasm(int16_t *restrict dst, const int16_t *restrict src,
             offs += 1 * SW;
         }
         src += step;
+    }
+}
+
+// (((src << 7) | (src >> 1)) + 1) >> 1 over u16x8
+static inline v128_t unpack8_w(v128_t s)
+{
+    v128_t v = wasm_v128_or(wasm_i16x8_shl(s, 7), wasm_u16x8_shr(s, 1));
+    return wasm_u16x8_shr(wasm_i16x8_add(v, wasm_i16x8_splat(1)), 1);
+}
+
+// (src - (src >> 8) + dither) >> 6 over u16x8
+static inline v128_t pack8_w(v128_t s, v128_t dither)
+{
+    return wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_sub(s, wasm_i16x8_shr(s, 8)), dither), 6);
+}
+
+/*
+ * Symmetric filter over i16x8: every tap pair shares a coefficient, so add the
+ * pair before the multiply. Pixels are at most 0x4000, the pair fits in u16.
+ */
+typedef struct {
+    v128_t lo, hi;
+} FilterSum;
+
+static inline v128_t filter_center_weight(const int16_t *param, int n)
+{
+    int32_t weight = 0x10000;
+    for (int i = 0; i < n; i++)
+        weight -= 2 * param[i];
+    return wasm_i32x4_splat(weight);
+}
+
+static inline FilterSum filter_center(v128_t center, v128_t weight)
+{
+    const v128_t round = wasm_i32x4_splat(0x8000);
+    return (FilterSum) {
+        wasm_i32x4_add(round, wasm_i32x4_mul(wasm_u32x4_extend_low_u16x8(center), weight)),
+        wasm_i32x4_add(round, wasm_i32x4_mul(wasm_u32x4_extend_high_u16x8(center), weight)),
+    };
+}
+
+static inline FilterSum filter_pair(FilterSum sum, v128_t l1, v128_t l2, v128_t coeff)
+{
+    v128_t pair = wasm_i16x8_add(l1, l2);
+    return (FilterSum) {
+        wasm_i32x4_add(sum.lo, wasm_u32x4_extmul_low_u16x8(pair, coeff)),
+        wasm_i32x4_add(sum.hi, wasm_u32x4_extmul_high_u16x8(pair, coeff)),
+    };
+}
+
+static inline v128_t filter_result(FilterSum sum)
+{
+    return wasm_i16x8_narrow_i32x4(wasm_u32x4_shr(sum.lo, 16), wasm_u32x4_shr(sum.hi, 16));
+}
+
+// 5-tap filter of 8 pixels, step is the distance between taps
+static inline v128_t blur2_w(const int16_t *src, ptrdiff_t step,
+                             v128_t weight, v128_t coeff1, v128_t coeff2)
+{
+    FilterSum sum = filter_center(wasm_v128_load(src), weight);
+    sum = filter_pair(sum, wasm_v128_load(src - step), wasm_v128_load(src + step), coeff1);
+    sum = filter_pair(sum, wasm_v128_load(src - 2 * step), wasm_v128_load(src + 2 * step), coeff2);
+    return filter_result(sum);
+}
+
+/*
+ * Whole gaussian blur for r2 < 0.5, where only 2 taps per side are not zero.
+ * Works on rows, so there is no conversion to stripes and back. The output has
+ * 2 more pixels on each side. tmp holds height + 9 rows of dst_stride.
+ */
+void ass_blur_small16_wasm(uint8_t *restrict dst, ptrdiff_t dst_stride,
+                           const uint8_t *restrict src, ptrdiff_t src_stride,
+                           size_t width, size_t height,
+                           const int16_t *param_x, const int16_t *param_y,
+                           int16_t *restrict tmp)
+{
+    const v128_t dither_even = wasm_i16x8_make(8, 40, 8, 40, 8, 40, 8, 40);
+    const v128_t dither_odd  = wasm_i16x8_make(56, 24, 56, 24, 56, 24, 56, 24);
+    v128_t weight = filter_center_weight(param_x, 2);
+    v128_t coeff1 = wasm_i16x8_splat(param_x[0]);
+    v128_t coeff2 = wasm_i16x8_splat(param_x[1]);
+
+    // 4 zero rows, the filtered rows, 4 zero rows, one unpacked source row
+    int16_t *row = tmp + 4 * dst_stride;
+    int16_t *line = row + (height + 4) * dst_stride;
+    memset(tmp, 0, 4 * dst_stride * sizeof(*tmp));
+    memset(row + height * dst_stride, 0, 4 * dst_stride * sizeof(*tmp));
+    memset(line, 0, (dst_stride + 4) * sizeof(*line));
+    for (size_t y = 0; y < height; y++) {
+        for (size_t x = 0; x < width; x += 8)
+            wasm_v128_store(line + 4 + x, unpack8_w(wasm_u16x8_load8x8(src + x)));
+        for (ptrdiff_t x = 0; x < dst_stride; x += 8)
+            wasm_v128_store(row + x, blur2_w(line + 2 + x, 1, weight, coeff1, coeff2));
+        row += dst_stride;
+        src += src_stride;
+    }
+
+    weight = filter_center_weight(param_y, 2);
+    coeff1 = wasm_i16x8_splat(param_y[0]);
+    coeff2 = wasm_i16x8_splat(param_y[1]);
+    row = tmp + 2 * dst_stride;
+    for (size_t y = 0; y < height + 4; y++) {
+        v128_t dither = (y & 1) ? dither_odd : dither_even;
+        for (ptrdiff_t x = 0; x < dst_stride; x += 16) {
+            v128_t v0 = blur2_w(row + x, dst_stride, weight, coeff1, coeff2);
+            v128_t v1 = blur2_w(row + x + 8, dst_stride, weight, coeff1, coeff2);
+            wasm_v128_store(dst + x, wasm_u8x16_narrow_i16x8(pack8_w(v0, dither),
+                                                             pack8_w(v1, dither)));
+        }
+        row += dst_stride;
+        dst += dst_stride;
     }
 }
 

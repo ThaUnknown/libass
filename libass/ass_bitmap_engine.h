@@ -137,6 +137,12 @@ Convert16to8Func      ass_stripe_pack16_wasm;
 FilterFunc            ass_shrink_horz16_wasm, ass_shrink_vert16_wasm;
 FilterFunc            ass_expand_horz16_wasm, ass_expand_vert16_wasm;
 
+void ass_blur_small16_wasm(uint8_t *restrict dst, ptrdiff_t dst_stride,
+                           const uint8_t *restrict src, ptrdiff_t src_stride,
+                           size_t width, size_t height,
+                           const int16_t *param_x, const int16_t *param_y,
+                           int16_t *restrict tmp);
+
 #define ENGINE_WASM_fill_solid      ass_fill_solid_tile32_wasm
 #define ENGINE_WASM_fill_halfplane  ass_fill_halfplane_tile32_wasm
 #define ENGINE_WASM_fill_generic    ass_fill_generic_tile32_wasm

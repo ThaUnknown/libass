@@ -194,6 +194,21 @@ bool ass_gaussian_blur(const BitmapEngine *engine, Bitmap *bm,
     if (!tmp)
         return false;
 
+#if defined(__wasm_simd128__)
+    if (r2x < 0.5 && r2y < 0.5 && engine->stripe_pack == ass_stripe_pack16_wasm) {
+        Bitmap blurred;
+        if (!ass_alloc_bitmap(engine, &blurred, w + 4, h + 4, false))
+            return false;
+        blurred.left = bm->left - 2;
+        blurred.top  = bm->top  - 2;
+        ass_blur_small16_wasm(blurred.buffer, blurred.stride, bm->buffer, bm->stride,
+                              w, h, blur_x.coeff, blur_y.coeff, tmp);
+        ass_free_bitmap(bm);
+        *bm = blurred;
+        return true;
+    }
+#endif
+
     ENGINE_CALL(engine, stripe_unpack, tmp, bm->buffer, bm->stride, w, h);
     int16_t *buf[2] = {tmp, tmp + size};
     int index = 0;

@@ -533,7 +533,7 @@ CacheClient *ass_cache_client_create(CacheClientSet *set)
     }
 
     if (pthread_cond_init(&client->cond, NULL) != 0) {
-        pthread_cond_destroy(&client->cond);
+        pthread_mutex_destroy(&client->mutex);
         free(client);
         return NULL;
     }

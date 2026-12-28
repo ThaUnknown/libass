@@ -3139,6 +3139,19 @@ static void trim_scratch_buffer(RenderContext *state)
 }
 
 #if ENABLE_THREADS
+// Render events until the frame has none left to start
+static void render_queued_events(RenderContext *state)
+{
+    ASS_Renderer *priv = state->renderer;
+    uintptr_t i;
+    while ((i = atomic_fetch_add_explicit(&priv->next_eimg, 1, memory_order_relaxed)) <
+           atomic_load_explicit(&priv->sent_eimgs, memory_order_relaxed)) {
+        ass_render_event(state, priv->eimg + i);
+        if (atomic_fetch_sub_explicit(&priv->processing_eimgs, 1, memory_order_acq_rel) == 1)
+            break;
+    }
+}
+
 static void *run_thread(void *ptr)
 {
     ASS_Renderer *priv = ptr;
@@ -3174,15 +3187,7 @@ static void *run_thread(void *ptr)
 
         pthread_mutex_unlock(&priv->mutex);
 
-        uintptr_t got_eimg;
-        while ((got_eimg = atomic_fetch_add_explicit(&priv->next_eimg, 1, memory_order_relaxed)) < atomic_load_explicit(&priv->sent_eimgs, memory_order_relaxed)) {
-            EventImages *imgs = priv->eimg + got_eimg;
-
-            ass_render_event(&state, imgs);
-
-            if (atomic_fetch_sub_explicit(&priv->processing_eimgs, 1, memory_order_acq_rel) - 1 == 0)
-                break;
-        }
+        render_queued_events(&state);
 
         trim_scratch_buffer(&state);
 
@@ -3651,7 +3656,11 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
         atomic_store_explicit(&priv->next_eimg, 0, memory_order_release);
 
         pthread_cond_broadcast(&priv->pool_cond);
+        pthread_mutex_unlock(&priv->mutex);
 
+        render_queued_events(&priv->state);
+
+        pthread_mutex_lock(&priv->mutex);
         while (atomic_load_explicit(&priv->processing_eimgs, memory_order_acquire))
             pthread_cond_wait(&priv->main_cond, &priv->mutex);
 

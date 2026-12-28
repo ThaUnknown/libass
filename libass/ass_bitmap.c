@@ -140,7 +140,16 @@ bool ass_copy_bitmap(const BitmapEngine *engine, Bitmap *dst, const Bitmap *src)
         return false;
     dst->left = src->left;
     dst->top  = src->top;
-    memcpy(dst->buffer, src->buffer, src->stride * src->h);
+    if (dst->stride == src->stride) {
+        memcpy(dst->buffer, src->buffer, src->stride * src->h);
+        return true;
+    }
+    // Rasterized bitmaps have the stride of their tiles
+    for (int32_t y = 0; y < src->h; y++) {
+        uint8_t *row = dst->buffer + y * dst->stride;
+        memcpy(row, src->buffer + y * src->stride, src->w);
+        memset(row + src->w, 0, dst->stride - src->w);
+    }
     return true;
 }
 
@@ -190,6 +199,10 @@ bool ass_outline_to_bitmap(RenderContext *state, Bitmap *bm,
         ass_free_bitmap(bm);
         return false;
     }
+
+    // Leave out the tile padding, later steps process every pixel
+    bm->w = w;
+    bm->h = h;
 
     return true;
 }

@@ -672,20 +672,14 @@ void ass_blur8_horz16_wasm(int16_t *restrict dst, const int16_t *restrict src,
 #define RK32_RESCALE_C(c, scale) \
     (((int32_t)((c) >> (7 + 5)) * (int64_t)(scale) + ((int64_t)1 << 44)) >> 45)
 
-// (c - va[x]) * w >> 16. The scalar promotes (c - va[x]) to 32-bit before the
-// multiply (no int16 truncation), so the subtraction must be done in i32x4.
-static inline v128_t rk32_cw(v128_t cv, v128_t vav, int32_t w) {
-    v128_t clo = wasm_i32x4_extend_low_i16x8(cv);
-    v128_t chi = wasm_i32x4_extend_high_i16x8(cv);
-    v128_t vlo = wasm_i32x4_extend_low_i16x8(vav);
-    v128_t vhi = wasm_i32x4_extend_high_i16x8(vav);
-    v128_t wv = wasm_i32x4_splat(w);
-    v128_t lo = wasm_i32x4_sub(clo, vlo);
-    v128_t hi = wasm_i32x4_sub(chi, vhi);
-    lo = wasm_i32x4_shr(wasm_i32x4_mul(lo, wv), 16);
-    hi = wasm_i32x4_shr(wasm_i32x4_mul(hi, wv), 16);
-    // i32 lane j sits in i16 sub-lanes 2j (low half); gather low halves back.
-    return wasm_i16x8_shuffle(lo, hi, 0, 2, 4, 6, 8, 10, 12, 14);
+// (c - va[x]) * w >> 16. The line crosses the tile, so the difference fits in
+// int16. The x86 version relies on that too.
+static inline v128_t rk32_cw(v128_t cv, v128_t vav, v128_t w)
+{
+    v128_t diff = wasm_i16x8_sub(cv, vav);
+    return wasm_i16x8_shuffle(wasm_i32x4_extmul_low_i16x8(diff, w),
+                              wasm_i32x4_extmul_high_i16x8(diff, w),
+                              1, 3, 5, 7, 9, 11, 13, 15);
 }
 
 static inline void rk32_update_border_line(int16_t res[32], int16_t abs_a, const int16_t va[32],
@@ -704,9 +698,10 @@ static inline void rk32_update_border_line(int16_t res[32], int16_t abs_a, const
     v128_t o2 = wasm_i16x8_splat(offs2);
     v128_t zero = wasm_i16x8_splat(0);
     v128_t sizev = wasm_i16x8_splat(size);
+    v128_t wv = wasm_i16x8_splat(w);
     for (int x = 0; x < 32; x += 8) {
         v128_t vav = wasm_v128_load(va + x);
-        v128_t cw = rk32_cw(cv, vav, w);
+        v128_t cw = rk32_cw(cv, vav, wv);
         v128_t c1 = wasm_i16x8_add(cw, o1);
         v128_t c2 = wasm_i16x8_add(cw, o2);
         c1 = wasm_i16x8_min(wasm_i16x8_max(c1, zero), sizev);

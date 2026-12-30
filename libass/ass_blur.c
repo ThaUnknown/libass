@@ -166,6 +166,70 @@ static void find_best_method(BlurMethod *blur, double r2)
 }
 
 /**
+ * \brief Combine bitmaps and blur the result row by row
+ * \param bm in: area of the pieces, out: result
+ * \param split store only the parts that are not empty, see ass_split_rows()
+ * \return false if the blur needs downscaling, or on an allocation failure
+ */
+bool ass_blur_pieces(const BitmapEngine *engine, Bitmap *bm, const BitmapPiece *pieces,
+                     size_t count, double r2x, double r2y, bool split, ASS_ScratchBuffer *scratch)
+{
+#if defined(__wasm_simd128__)
+    BlurMethod x, y;
+    find_best_method(&x, r2x);
+    if (r2y == r2x)
+        y = x;
+    else find_best_method(&y, r2y);
+    if (x.level || y.level || engine->stripe_pack != ass_stripe_pack16_wasm)
+        return false;
+
+    // the outer taps are zero for a small blur
+    BlurRows blur = {
+        .nx = r2x < 0.5 ? 2 : x.radius, .param_x = x.coeff,
+        .ny = r2y < 0.5 ? 2 : y.radius, .param_y = y.coeff,
+    };
+    int32_t src_h = bm->h, w = bm->w + 2 * blur.nx, h = src_h + 2 * blur.ny;
+    blur.width = ass_align(16, w);
+    size_t stride = ass_align(BLUR_CHUNK, w), rows = split ? ass_split_height(w, h) : 0;
+    uint8_t *src = ass_scratch_alloc(scratch, (rows + 3) * stride + 16 +
+                                              2 * ASS_BLUR_ROWS_TMP(stride, blur.ny));
+    Bitmap out = { bm->left - blur.nx, bm->top - blur.ny, w, h };
+    // 3 more rows, the padding of a row can overwrite the ones after it
+    if (!src || (!split && !ass_alloc_bitmap(engine, &out, w, h + 3, false)))
+        return false;
+    out.h = h;
+    // 16 zeros, the source row, 2 rows for used and flat, and the output rows
+    memset(src, 0, 16);
+    src += 16;
+    uint8_t *used = src + stride, *band = used + 2 * stride;
+    blur.flat = (FlatChunk *) (used + stride);
+    ass_blur_rows_init(&blur, stride, (int16_t *) (band + rows * stride));
+
+    for (int32_t row = 0; row < h; row++) {
+        memset(src, 0, stride);
+        for (size_t i = 0; i < count && row < src_h; i++) {
+            const Bitmap *piece = pieces[i].bm;
+            int32_t piece_y = row - pieces[i].y;
+            if (piece_y >= 0 && piece_y < piece->h)
+                ENGINE_CALL(engine, add_bitmaps, src + pieces[i].x, stride,
+                            piece->buffer + piece_y * piece->stride, piece->stride, piece->w, 1);
+        }
+        ass_blur_next_row(&blur, split ? band + row % rows * stride : out.buffer + row * out.stride,
+                          row < src_h ? src : NULL);
+        if (split && (row % rows == rows - 1 || row == h - 1) &&
+                !ass_split_rows(engine, &out, band, stride, row - row % rows, row + 1, used)) {
+            ass_free_bitmap(&out);
+            return false;
+        }
+    }
+    *bm = out;
+    return true;
+#else
+    return false;
+#endif
+}
+
+/**
  * \brief Perform approximate gaussian blur
  * \param r2x in: desired standard deviation along X axis squared
  * \param r2y in: desired standard deviation along Y axis squared
@@ -173,6 +237,13 @@ static void find_best_method(BlurMethod *blur, double r2)
 bool ass_gaussian_blur(const BitmapEngine *engine, Bitmap *bm,
                        double r2x, double r2y, ASS_ScratchBuffer *scratch)
 {
+    Bitmap blurred = *bm;
+    if (ass_blur_pieces(engine, &blurred, &(BitmapPiece) { bm, 0, 0 }, 1, r2x, r2y, false, scratch)) {
+        ass_free_bitmap(bm);
+        *bm = blurred;
+        return true;
+    }
+
     BlurMethod blur_x, blur_y;
     find_best_method(&blur_x, r2x);
     if (r2y == r2x)
@@ -193,21 +264,6 @@ bool ass_gaussian_blur(const BitmapEngine *engine, Bitmap *bm,
     int16_t *tmp = ass_scratch_alloc(scratch, 4 * size);
     if (!tmp)
         return false;
-
-#if defined(__wasm_simd128__)
-    if (r2x < 0.5 && r2y < 0.5 && engine->stripe_pack == ass_stripe_pack16_wasm) {
-        Bitmap blurred;
-        if (!ass_alloc_bitmap(engine, &blurred, w + 4, h + 4, false))
-            return false;
-        blurred.left = bm->left - 2;
-        blurred.top  = bm->top  - 2;
-        ass_blur_small16_wasm(blurred.buffer, blurred.stride, bm->buffer, bm->stride,
-                              w, h, blur_x.coeff, blur_y.coeff, tmp);
-        ass_free_bitmap(bm);
-        *bm = blurred;
-        return true;
-    }
-#endif
 
     ENGINE_CALL(engine, stripe_unpack, tmp, bm->buffer, bm->stride, w, h);
     int16_t *buf[2] = {tmp, tmp + size};

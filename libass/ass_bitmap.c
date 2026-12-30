@@ -113,6 +113,8 @@ bool ass_alloc_bitmap(const BitmapEngine *engine, Bitmap *bm,
     bm->h = h;
     bm->stride = s;
     bm->buffer = buf;
+    bm->parts = NULL;
+    bm->n_parts = 0;
     return true;
 }
 
@@ -127,7 +129,73 @@ bool ass_realloc_bitmap(const BitmapEngine *engine, Bitmap *bm, int32_t w, int32
 
 void ass_free_bitmap(Bitmap *bm)
 {
+    for (size_t i = 0; !bm->buffer && i < bm->n_parts; i++)
+        ass_aligned_free(bm->parts[i].buffer);
     ass_aligned_free(bm->buffer);
+    free(bm->parts);
+}
+
+enum { SPLIT_ROWS = 64, SPLIT_BLOCK = 16, SPLIT_GAP = 3 };     // GAP is in blocks
+
+int32_t ass_split_height(int32_t w, int32_t h)
+{
+    return (int64_t) w * h < 512 * 512 ? h : SPLIT_ROWS;
+}
+
+/**
+ * \brief Add the parts of some rows that are not empty to a bitmap
+ * Most of a rotated line or a large outline is empty. Without these areas there
+ * is less to store, clip, upload and draw.
+ * \param rows row y of the bitmap, copied if the bitmap has no buffer
+ * \param tmp memory for one row
+ */
+bool ass_split_rows(const BitmapEngine *engine, Bitmap *bm, uint8_t *rows, ptrdiff_t stride,
+                    int32_t y, int32_t y_max, void *tmp)
+{
+    int blocks = (bm->w + SPLIT_BLOCK - 1) / SPLIT_BLOCK;
+    size_t max_parts = (bm->h / ass_split_height(bm->w, bm->h) + 1) * (blocks / SPLIT_GAP + 1);
+    if (!bm->parts && !ASS_REALLOC_ARRAY(bm->parts, max_parts))
+        return false;
+
+    uint64_t *used = tmp;
+    memset(used, 0, blocks * SPLIT_BLOCK);
+    for (int row = 0; row < y_max - y; row++)
+        for (int i = 0; i < blocks * 2; i++) {
+            uint64_t pixels;
+            memcpy(&pixels, rows + row * stride + i * 8, 8);
+            used[i] |= pixels;
+        }
+
+    for (int i = 0, end; i < blocks; i = end + 1) {
+        end = i;
+        if (!(used[2 * i] | used[2 * i + 1]))
+            continue;
+        for (int next = i; next < blocks && next - end < SPLIT_GAP; next++)
+            if (used[2 * next] | used[2 * next + 1])
+                end = next + 1;
+
+        int32_t x = i * SPLIT_BLOCK, w = FFMIN(end * SPLIT_BLOCK, bm->w) - x;
+        Bitmap part = { x, y, w, y_max - y, stride, rows + x };
+        if (!bm->buffer) {
+            if (!ass_alloc_bitmap(engine, &part, w, y_max - y, false))
+                return false;
+            for (int row = 0; row < part.h; row++)
+                memcpy(part.buffer + row * part.stride, rows + row * stride + x, part.stride);
+        }
+        bm->parts[bm->n_parts++] = part;
+    }
+    return true;
+}
+
+void ass_split_bitmap(const BitmapEngine *engine, Bitmap *bm, ASS_ScratchBuffer *scratch)
+{
+    void *tmp;
+    if (!bm->buffer || ass_split_height(bm->w, bm->h) == bm->h ||
+            !(tmp = ass_scratch_alloc(scratch, bm->stride)))
+        return;
+    for (int32_t y = 0; y < bm->h; y += SPLIT_ROWS)
+        ass_split_rows(engine, bm, bm->buffer + y * bm->stride, bm->stride,
+                       y, FFMIN(y + SPLIT_ROWS, bm->h), tmp);
 }
 
 bool ass_copy_bitmap(const BitmapEngine *engine, Bitmap *dst, const Bitmap *src)

@@ -28,17 +28,31 @@
 #include "ass_bitmap_engine.h"
 #include "ass_utils.h"
 
-typedef struct {
+typedef struct bitmap {
     int32_t left, top;
     int32_t w, h;         // width, height
     ptrdiff_t stride;
     uint8_t *buffer;      // h * stride buffer
+    // Areas that are not empty, relative to this bitmap. They own their buffers
+    // if this bitmap has none.
+    struct bitmap *parts;
+    size_t n_parts;
 } Bitmap;
+
+// A bitmap at a position in a larger one
+typedef struct {
+    const Bitmap *bm;
+    int32_t x, y;
+} BitmapPiece;
 
 bool ass_alloc_bitmap(const BitmapEngine *engine, Bitmap *bm, int32_t w, int32_t h, bool zero);
 bool ass_realloc_bitmap(const BitmapEngine *engine, Bitmap *bm, int32_t w, int32_t h);
 bool ass_copy_bitmap(const BitmapEngine *engine, Bitmap *dst, const Bitmap *src);
 void ass_free_bitmap(Bitmap *bm);
+int32_t ass_split_height(int32_t w, int32_t h);
+bool ass_split_rows(const BitmapEngine *engine, Bitmap *bm, uint8_t *rows, ptrdiff_t stride,
+                    int32_t y, int32_t y_max, void *tmp);
+void ass_split_bitmap(const BitmapEngine *engine, Bitmap *bm, ASS_ScratchBuffer *scratch);
 
 struct render_context;
 
@@ -48,6 +62,8 @@ bool ass_outline_to_bitmap(struct render_context *state, Bitmap *bm,
 void ass_synth_blur(const BitmapEngine *engine, Bitmap *bm,
                     int be, double blur_r2x, double blur_r2y, ASS_ScratchBuffer *scratch);
 
+bool ass_blur_pieces(const BitmapEngine *engine, Bitmap *bm, const BitmapPiece *pieces,
+                     size_t count, double r2x, double r2y, bool split, ASS_ScratchBuffer *scratch);
 bool ass_gaussian_blur(const BitmapEngine *engine, Bitmap *bm,
                        double r2x, double r2y, ASS_ScratchBuffer *scratch);
 void ass_shift_bitmap(const BitmapEngine *engine, Bitmap *bm,

@@ -343,63 +343,109 @@ static inline v128_t filter_result(FilterSum sum)
     return wasm_i16x8_narrow_i32x4(wasm_u32x4_shr(sum.lo, 16), wasm_u32x4_shr(sum.hi, 16));
 }
 
-// 5-tap filter of 8 pixels, step is the distance between taps
-static inline v128_t blur2_w(const int16_t *src, ptrdiff_t step,
-                             v128_t weight, v128_t coeff1, v128_t coeff2)
+// Filter a chunk of a row with n taps per side, taps are the 2 * n + 1 source rows
+static inline __attribute__((always_inline))
+void blur_chunk_n(int16_t *restrict dst, int16_t *const *taps, size_t x, size_t end,
+                  const int16_t *param, const int n)
 {
-    FilterSum sum = filter_center(wasm_v128_load(src), weight);
-    sum = filter_pair(sum, wasm_v128_load(src - step), wasm_v128_load(src + step), coeff1);
-    sum = filter_pair(sum, wasm_v128_load(src - 2 * step), wasm_v128_load(src + 2 * step), coeff2);
-    return filter_result(sum);
+    v128_t weight = filter_center_weight(param, n), coeff[8];
+    for (int i = 0; i < n; i++)
+        coeff[i] = wasm_i16x8_splat(param[i]);
+
+    for (; x < end; x += 8) {
+        FilterSum sum = filter_center(wasm_v128_load(taps[n] + x), weight);
+        for (int i = 1; i <= n; i++)
+            sum = filter_pair(sum, wasm_v128_load(taps[n - i] + x),
+                              wasm_v128_load(taps[n + i] + x), coeff[i - 1]);
+        wasm_v128_store(dst + x, filter_result(sum));
+    }
+}
+
+// A constant n is 2 times faster
+static void blur_chunk(int16_t *restrict dst, int16_t *const *taps, size_t x, size_t end,
+                       const int16_t *param, int n)
+{
+    switch (n) {
+    case 2:  blur_chunk_n(dst, taps, x, end, param, 2); break;
+    case 4:  blur_chunk_n(dst, taps, x, end, param, 4); break;
+    case 5:  blur_chunk_n(dst, taps, x, end, param, 5); break;
+    case 6:  blur_chunk_n(dst, taps, x, end, param, 6); break;
+    case 7:  blur_chunk_n(dst, taps, x, end, param, 7); break;
+    default: blur_chunk_n(dst, taps, x, end, param, 8); break;
+    }
 }
 
 /*
- * Whole gaussian blur for r2 < 0.5, where only 2 taps per side are not zero.
- * Works on rows, so there is no conversion to stripes and back. The output has
- * 2 more pixels on each side. tmp holds height + 9 rows of dst_stride.
+ * Gaussian blur without downscaling, one row per call. Keeps only the
+ * 2 * ny + 1 rows of the vertical filter, which fit in the CPU cache. The
+ * output has nx and ny more pixels on each side.
  */
-void ass_blur_small16_wasm(uint8_t *restrict dst, ptrdiff_t dst_stride,
-                           const uint8_t *restrict src, ptrdiff_t src_stride,
-                           size_t width, size_t height,
-                           const int16_t *param_x, const int16_t *param_y,
-                           int16_t *restrict tmp)
+void ass_blur_rows_init(BlurRows *blur, size_t stride, int16_t *tmp)
 {
-    const v128_t dither_even = wasm_i16x8_make(8, 40, 8, 40, 8, 40, 8, 40);
-    const v128_t dither_odd  = wasm_i16x8_make(56, 24, 56, 24, 56, 24, 56, 24);
-    v128_t weight = filter_center_weight(param_x, 2);
-    v128_t coeff1 = wasm_i16x8_splat(param_x[0]);
-    v128_t coeff2 = wasm_i16x8_splat(param_x[1]);
+    memset(tmp, 0, 2 * ASS_BLUR_ROWS_TMP(stride, blur->ny));
+    blur->stride = stride;
+    blur->y = 0;
+    blur->result = tmp;
+    blur->line = tmp + stride + 16;
+    for (size_t i = 0; i * BLUR_CHUNK < stride; i++)
+        blur->flat[i] = (FlatChunk) { .since = -2 * blur->ny };
+    for (int i = 0; i <= 2 * blur->nx; i++)
+        blur->taps[i] = blur->line - 2 * blur->nx + i;
+    for (int i = 0; i <= 2 * blur->ny; i++)
+        blur->rows[i] = blur->line + (i + 1) * stride;
+}
 
-    // 4 zero rows, the filtered rows, 4 zero rows, one unpacked source row
-    int16_t *row = tmp + 4 * dst_stride;
-    int16_t *line = row + (height + 4) * dst_stride;
-    memset(tmp, 0, 4 * dst_stride * sizeof(*tmp));
-    memset(row + height * dst_stride, 0, 4 * dst_stride * sizeof(*tmp));
-    memset(line, 0, (dst_stride + 4) * sizeof(*line));
-    for (size_t y = 0; y < height; y++) {
-        for (size_t x = 0; x < width; x += 8)
-            wasm_v128_store(line + 4 + x, unpack8_w(wasm_u16x8_load8x8(src + x)));
-        for (ptrdiff_t x = 0; x < dst_stride; x += 8)
-            wasm_v128_store(row + x, blur2_w(line + 2 + x, 1, weight, coeff1, coeff2));
-        row += dst_stride;
-        src += src_stride;
-    }
+// src is NULL after the last source row. It has 16 zeros before the first pixel,
+// and zeros up to stride, which is a multiple of BLUR_CHUNK.
+void ass_blur_next_row(BlurRows *blur, uint8_t *restrict dst, const uint8_t *restrict src)
+{
+    const v128_t dither = blur->y & 1 ? wasm_i16x8_make(56, 24, 56, 24, 56, 24, 56, 24) :
+                                        wasm_i16x8_make(8, 40, 8, 40, 8, 40, 8, 40);
+    int16_t *row = blur->rows[0], *result = blur->result;
+    memmove(blur->rows, blur->rows + 1, 2 * blur->ny * sizeof(row));
+    blur->rows[2 * blur->ny] = row;
 
-    weight = filter_center_weight(param_y, 2);
-    coeff1 = wasm_i16x8_splat(param_y[0]);
-    coeff2 = wasm_i16x8_splat(param_y[1]);
-    row = tmp + 2 * dst_stride;
-    for (size_t y = 0; y < height + 4; y++) {
-        v128_t dither = (y & 1) ? dither_odd : dither_even;
-        for (ptrdiff_t x = 0; x < dst_stride; x += 16) {
-            v128_t v0 = blur2_w(row + x, dst_stride, weight, coeff1, coeff2);
-            v128_t v1 = blur2_w(row + x + 8, dst_stride, weight, coeff1, coeff2);
-            wasm_v128_store(dst + x, wasm_u8x16_narrow_i16x8(pack8_w(v0, dither),
-                                                             pack8_w(v1, dither)));
+    // Most of a large bitmap is empty or solid. Blur does not change a chunk
+    // where every tap has the same value.
+    for (size_t start = 0; start < blur->stride; start += BLUR_CHUNK) {
+        FlatChunk *flat = &blur->flat[start / BLUR_CHUNK];
+        uint8_t value = src ? src[start] : 0;
+        v128_t pixels = wasm_i8x16_splat(value), diff = wasm_i8x16_splat(0);
+        for (int i = -16; src && i < BLUR_CHUNK; i += 16)
+            diff = wasm_v128_or(diff, wasm_v128_xor(pixels, wasm_v128_load(src + start + i)));
+        if (wasm_v128_any_true(diff)) {
+            flat->since = blur->y + 1;
+            for (int i = -16; i < BLUR_CHUNK; i += 8)
+                wasm_v128_store(blur->line + start + i,
+                                unpack8_w(wasm_u16x8_load8x8(src + start + i)));
+        } else if (flat->value != value) {
+            *flat = (FlatChunk) { blur->y, value };
         }
-        row += dst_stride;
-        dst += dst_stride;
     }
+
+    // A second loop, because a load right after the stores above is slow
+    for (size_t start = 0; start < blur->stride; start += BLUR_CHUNK) {
+        const FlatChunk *flat = &blur->flat[start / BLUR_CHUNK];
+        // do not filter the padding, small glyphs have more of it than pixels
+        size_t end = start + BLUR_CHUNK < blur->width ? start + BLUR_CHUNK : blur->width;
+        if (flat->since > blur->y) {
+            blur_chunk(row, blur->taps, start, end, blur->param_x, blur->nx);
+        } else {
+            v128_t pixels = unpack8_w(wasm_i16x8_splat(flat->value));
+            for (size_t x = start; x < start + BLUR_CHUNK; x += 8)
+                wasm_v128_store(row + x, pixels);
+        }
+        if (blur->y - flat->since >= 2 * blur->ny) {
+            memset(dst + start, flat->value, BLUR_CHUNK);
+            continue;
+        }
+        blur_chunk(result, blur->rows, start, end, blur->param_y, blur->ny);
+        for (size_t x = start; x < end; x += 16)
+            wasm_v128_store(dst + x, wasm_u8x16_narrow_i16x8(
+                pack8_w(wasm_v128_load(result + x),     dither),
+                pack8_w(wasm_v128_load(result + x + 8), dither)));
+    }
+    blur->y++;
 }
 
 static inline __attribute__((always_inline))

@@ -137,11 +137,26 @@ Convert16to8Func      ass_stripe_pack16_wasm;
 FilterFunc            ass_shrink_horz16_wasm, ass_shrink_vert16_wasm;
 FilterFunc            ass_expand_horz16_wasm, ass_expand_vert16_wasm;
 
-void ass_blur_small16_wasm(uint8_t *restrict dst, ptrdiff_t dst_stride,
-                           const uint8_t *restrict src, ptrdiff_t src_stride,
-                           size_t width, size_t height,
-                           const int16_t *param_x, const int16_t *param_y,
-                           int16_t *restrict tmp);
+// the first row from which a chunk of pixels and its taps all have this value
+typedef struct {
+    int since, value;
+} FlatChunk;
+
+typedef struct {
+    int nx, ny;     // taps per side
+    const int16_t *param_x, *param_y;
+    size_t width, stride;   // width is a multiple of 16, stride of BLUR_CHUNK
+    int y;
+    FlatChunk *flat;
+    int16_t *line, *result, *taps[17], *rows[17];
+} BlurRows;
+
+#define BLUR_CHUNK 64
+
+#define ASS_BLUR_ROWS_TMP(stride, ny)  ((2 * (ny) + 3) * (stride) + 16)
+void ass_blur_rows_init(BlurRows *blur, size_t stride, int16_t *tmp);
+void ass_blur_next_row(BlurRows *blur, uint8_t *restrict dst,
+                       const uint8_t *restrict src);
 
 #define ENGINE_WASM_fill_solid      ass_fill_solid_tile32_wasm
 #define ENGINE_WASM_fill_halfplane  ass_fill_halfplane_tile32_wasm

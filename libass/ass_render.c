@@ -512,6 +512,17 @@ render_glyph(RenderContext *state, Bitmap *bm, int dst_x, int dst_y,
              uint32_t color, uint32_t color2, int brk, ASS_Image **tail,
              unsigned type, CompositeHashValue *source)
 {
+    if (bm->n_parts) {
+        for (size_t i = 0; i < bm->n_parts; i++) {
+            Bitmap part = bm->parts[i];
+            part.left += bm->left;
+            part.top  += bm->top;
+            tail = render_glyph(state, &part, dst_x, dst_y, color, color2, brk,
+                                tail, type, source);
+        }
+        return tail;
+    }
+
     // Inverse clipping in use?
     if (state->clip_mode)
         return render_glyph_i(state, bm, dst_x, dst_y, color, color2,
@@ -771,9 +782,12 @@ static void restore_transform(double m[3][3], const BitmapHashKey *key)
 }
 
 // Calculate bitmap memory footprint
-static inline size_t bitmap_size(const Bitmap *bm)
+static size_t bitmap_size(const Bitmap *bm)
 {
-    return bm->stride * bm->h;
+    size_t size = bm->stride * bm->h;
+    for (size_t i = 0; !bm->buffer && i < bm->n_parts; i++)
+        size += bitmap_size(&bm->parts[i]);
+    return size;
 }
 
 /**
@@ -855,15 +869,18 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
             }
 
             // Allocate new buffer and add to free list
-            nbuffer = ass_aligned_alloc(align, as * ah + align, false);
+            unsigned ns = ass_align(align, aw);
+            nbuffer = ass_aligned_alloc(align, ns * ah + align, false);
             if (!nbuffer)
                 break;
 
             // Blend together
-            memcpy(nbuffer, abuffer, ((ah - 1) * as) + aw);
-            ENGINE_CALL(&render_priv->engine, imul_bitmaps, nbuffer + atop * as + aleft, as,
+            for (int y = 0; y < ah; y++)
+                memcpy(nbuffer + y * ns, abuffer + y * as, aw);
+            ENGINE_CALL(&render_priv->engine, imul_bitmaps, nbuffer + atop * ns + aleft, ns,
                                              bbuffer + btop * bs + bleft, bs,
                                              w, h);
+            cur->stride = ns;
         } else {
             // Regular clip
             if (ax + aw < bx || ay + ah < by || ax > bx + bw ||
@@ -2680,7 +2697,7 @@ static void render_and_combine_glyphs(RenderContext *state,
         if (!val)
             continue;
 
-        if (val->bm.buffer)
+        if (val->bm.buffer || val->bm.n_parts)
             info->bm = &val->bm;
         if (val->bm_o.buffer)
             info->bm_o = &val->bm_o;
@@ -2730,6 +2747,31 @@ int ass_be_padding(int be)
 
 static _Atomic AtomicInt composite_cache_id;
 
+// Blur text without border and shadow, without a buffer for the whole text
+static bool blur_glyphs(RenderContext *state, const CompositeHashKey *k, Bitmap *bm,
+                        const ASS_Rect *rect, double r2x, double r2y)
+{
+    BitmapPiece *pieces = ass_realloc_array(NULL, k->bitmap_count, sizeof(*pieces));
+    if (!pieces)
+        return false;
+    size_t count = 0;
+    for (size_t i = 0; i < k->bitmap_count; i++) {
+        const BitmapRef *ref = &k->bitmaps[i];
+        if (ref->bm)
+            pieces[count++] = (BitmapPiece) {
+                ref->bm, ref->pos.x + ref->bm->left - rect->x_min,
+                ref->pos.y + ref->bm->top - rect->y_min
+            };
+    }
+    Bitmap area = { rect->x_min, rect->y_min, rect->x_max - rect->x_min, rect->y_max - rect->y_min };
+    bool done = ass_blur_pieces(&state->renderer->engine, &area, pieces, count,
+                                r2x, r2y, true, &state->scratch_buffer);
+    if (done)
+        *bm = area;
+    free(pieces);
+    return done;
+}
+
 size_t ass_composite_construct(void *key, void *value, void *priv)
 {
     RenderContext *state = priv;
@@ -2759,6 +2801,14 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
             n_bm_o++;
         }
     }
+
+    double r2x = restore_blur(k->filter.blur_x);
+    double r2y = restore_blur(k->filter.blur_y);
+    if (n_bm && !n_bm_o && !k->filter.be && (r2x > 0.001 || r2y > 0.001) &&
+            !(k->filter.flags & ~FILTER_FILL_IN_BORDER) &&
+            blur_glyphs(state, k, &v->bm, &rect, r2x, r2y))
+        return sizeof(CompositeHashKey) + sizeof(CompositeHashValue) +
+            k->bitmap_count * sizeof(BitmapRef) + bitmap_size(&v->bm);
 
     int bord = ass_be_padding(k->filter.be);
     if (!bord && n_bm == 1) {
@@ -2813,8 +2863,6 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
     }
 
     int flags = k->filter.flags;
-    double r2x = restore_blur(k->filter.blur_x);
-    double r2y = restore_blur(k->filter.blur_y);
     if (!(flags & FILTER_NONZERO_BORDER) || (flags & FILTER_BORDER_STYLE_3))
         ass_synth_blur(&render_priv->engine, &v->bm,
                        k->filter.be, r2x, r2y, &state->scratch_buffer);
@@ -2847,6 +2895,10 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
 
     if ((flags & FILTER_FILL_IN_SHADOW) && !(flags & FILTER_FILL_IN_BORDER))
         ass_fix_outline(&render_priv->engine, &v->bm, &v->bm_o);
+
+    ass_split_bitmap(&render_priv->engine, &v->bm,   &state->scratch_buffer);
+    ass_split_bitmap(&render_priv->engine, &v->bm_o, &state->scratch_buffer);
+    ass_split_bitmap(&render_priv->engine, &v->bm_s, &state->scratch_buffer);
 
     return sizeof(CompositeHashKey) + sizeof(CompositeHashValue) +
         k->bitmap_count * sizeof(BitmapRef) +

@@ -37,6 +37,7 @@ typedef struct bitmap {
     // bitmap, and own their buffers if this bitmap has none.
     struct bitmap *parts;
     size_t n_parts;
+    bool shared;          // another bitmap owns the memory
 } Bitmap;
 
 // A bitmap at a position in a larger one

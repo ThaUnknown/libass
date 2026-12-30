@@ -115,6 +115,7 @@ bool ass_alloc_bitmap(const BitmapEngine *engine, Bitmap *bm,
     bm->buffer = buf;
     bm->parts = NULL;
     bm->n_parts = 0;
+    bm->shared = false;
     return true;
 }
 
@@ -129,6 +130,8 @@ bool ass_realloc_bitmap(const BitmapEngine *engine, Bitmap *bm, int32_t w, int32
 
 void ass_free_bitmap(Bitmap *bm)
 {
+    if (bm->shared)
+        return;
     for (size_t i = 0; !bm->buffer && i < bm->n_parts; i++)
         ass_aligned_free(bm->parts[i].buffer);
     ass_aligned_free(bm->buffer);
@@ -203,7 +206,7 @@ void ass_split_bitmap(const BitmapEngine *engine, Bitmap *bm, ASS_ScratchBuffer 
 {
     uint64_t *used;
     ptrdiff_t stride = bm->stride;
-    if (!bm->buffer || ass_split_height(bm->w, bm->h) == bm->h ||
+    if (!bm->buffer || bm->shared || ass_split_height(bm->w, bm->h) == bm->h ||
             !(used = ass_scratch_alloc(scratch, stride)))
         return;
     for (int32_t y = 0, y_max; y < bm->h; y = y_max) {
@@ -247,25 +250,33 @@ bool ass_copy_bitmap(const BitmapEngine *engine, Bitmap *dst, const Bitmap *src)
 }
 
 // Add the runs of tiles that are not empty. The buffer has no pixels outside of them.
-static bool split_tiles(Bitmap *bm, const uint8_t *empty, size_t tiles, int size)
+static bool split_tiles(const BitmapEngine *engine, Bitmap *bm, const uint8_t *empty, size_t tiles)
 {
     if (!ASS_REALLOC_ARRAY(bm->parts, tiles + 1))
         return false;
+    int size = 1 << engine->tile_order, columns = bm->stride / size;
     // One part must exist, a bitmap without parts has pixels everywhere
-    bm->parts[bm->n_parts++] = (Bitmap) { 0, 0, 0, FFMIN(size, bm->h), bm->stride, bm->buffer };
-    int columns = bm->stride / size;
-    for (size_t i = 0; i < tiles; i++) {
-        if (empty[i])
-            continue;
-        int32_t x = i % columns * size, y = i / columns * size, x_max = FFMIN(x + size, bm->w);
-        Bitmap *last = &bm->parts[bm->n_parts - 1];
-        if (last->top == y && last->left + last->w == x)
-            last->w = x_max - last->left;
-        else
-            bm->parts[bm->n_parts++] = (Bitmap) {
-                x, y, x_max - x, FFMIN(size, bm->h - y), bm->stride, bm->buffer + y * bm->stride + x
-            };
-    }
+    bm->parts[bm->n_parts++] = (Bitmap) { 0, 0, 0, FFMIN(2 * size, bm->h), bm->stride, bm->buffer };
+    // Two rows of tiles have the same parts, because each part has a fixed cost
+    for (int32_t y = 0; y < bm->h; y += 2 * size, empty += 2 * columns)
+        for (int32_t x = 0; x < bm->w; x += size) {
+            uint8_t *tile = bm->buffer + y * bm->stride + x;
+            bool empty0 = empty[x / size], empty1 = y + size >= bm->h || empty[x / size + columns];
+            if (empty0 && empty1)
+                continue;
+            if (empty0)
+                ENGINE_CALL(engine, fill_solid, tile, bm->stride, 0);
+            if (empty1 && y + size < bm->h)
+                ENGINE_CALL(engine, fill_solid, tile + size * bm->stride, bm->stride, 0);
+            int32_t x_max = FFMIN(x + size, bm->w);
+            Bitmap *last = &bm->parts[bm->n_parts - 1];
+            if (last->top == y && last->left + last->w == x)
+                last->w = x_max - last->left;
+            else
+                bm->parts[bm->n_parts++] = (Bitmap) {
+                    x, y, x_max - x, FFMIN(2 * size, bm->h - y), bm->stride, tile
+                };
+        }
     return true;
 }
 
@@ -328,7 +339,7 @@ bool ass_outline_to_bitmap(RenderContext *state, Bitmap *bm,
     bm->w = w;
     bm->h = h;
 
-    if (rst->empty && !split_tiles(bm, rst->empty, tiles, mask + 1)) {
+    if (rst->empty && !split_tiles(&render_priv->engine, bm, rst->empty, tiles)) {
         ass_free_bitmap(bm);
         return false;
     }

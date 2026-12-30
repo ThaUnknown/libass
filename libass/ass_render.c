@@ -2783,7 +2783,14 @@ static void combine_bitmaps(RenderContext *state, const CompositeHashKey *k,
         rect.x_min - bord, rect.y_min - bord,
         rect.x_max - rect.x_min + 2 * bord, rect.y_max - rect.y_min + 2 * bord
     };
-    if (count && !be && (r2x > 0.001 || r2y > 0.001) &&
+    bool filter = be || r2x > 0.001 || r2y > 0.001;
+    if (count == 1 && split && !filter) {
+        // Nothing changes it, and the cache key keeps it alive
+        *bm = *pieces->bm;
+        bm->left = area.left;
+        bm->top  = area.top;
+        bm->shared = true;
+    } else if (count && !be && filter &&
             ass_blur_pieces(engine, &area, pieces, count, r2x, r2y, split, &state->scratch_buffer)) {
         *bm = area;
     } else if (count && ass_alloc_bitmap(engine, bm, area.w, area.h, true)) {

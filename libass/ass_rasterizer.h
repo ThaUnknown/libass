@@ -54,6 +54,10 @@ typedef struct {
     size_t n_first;
 
     uint8_t *tile;
+
+    // if set, mark the empty tiles of the bitmap here and do not write them
+    uint8_t *empty;
+    const uint8_t *bitmap;
 } RasterizerData;
 
 bool ass_rasterizer_init(const BitmapEngine *engine, RasterizerData *rst, int outline_error);

@@ -148,7 +148,8 @@ typedef struct {
     size_t width, stride;   // width is a multiple of 16, stride of BLUR_CHUNK
     int y;
     FlatChunk *flat;
-    int16_t *line, *result, *taps[17], *rows[17];
+    uint8_t *used;  // all output rows combined
+    int16_t *line, *result, *taps[17], *rows[34];
 } BlurRows;
 
 #define BLUR_CHUNK 64

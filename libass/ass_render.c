@@ -832,7 +832,6 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
         int left, top, right, bottom, w, h;
         int ax, ay, aw, ah, as;
         int bx, by, bw, bh, bs;
-        int aleft, atop, bleft, btop;
         unsigned char *abuffer, *bbuffer, *nbuffer;
 
         abuffer = cur->bitmap;
@@ -853,12 +852,8 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
         top = (ay > by) ? ay : by;
         right = ((ax + aw) < (bx + bw)) ? (ax + aw) : (bx + bw);
         bottom = ((ay + ah) < (by + bh)) ? (ay + ah) : (by + bh);
-        aleft = left - ax;
-        atop = top - ay;
         w = right - left;
         h = bottom - top;
-        bleft = left - bx;
-        btop = top - by;
 
         unsigned align = 1 << render_priv->engine.align_order;
         if (state->clip_drawing_mode) {
@@ -874,12 +869,8 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
             if (!nbuffer)
                 break;
 
-            // Blend together
             for (int y = 0; y < ah; y++)
                 memcpy(nbuffer + y * ns, abuffer + y * as, aw);
-            ENGINE_CALL(&render_priv->engine, imul_bitmaps, nbuffer + atop * ns + aleft, ns,
-                                             bbuffer + btop * bs + bleft, bs,
-                                             w, h);
             cur->stride = ns;
         } else {
             // Regular clip
@@ -891,20 +882,33 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
 
             // Allocate new buffer and add to free list
             unsigned ns = ass_align(align, w);
-            nbuffer = ass_aligned_alloc(align, ns * h + align, false);
+            nbuffer = ass_aligned_alloc(align, ns * h + align, clip_bm->n_parts);
             if (!nbuffer)
                 break;
 
-            // Blend together
-            ENGINE_CALL(&render_priv->engine, mul_bitmaps, nbuffer, ns,
-                                            abuffer + atop * as + aleft, as,
-                                            bbuffer + btop * bs + bleft, bs,
-                                            w, h);
-            cur->dst_x += aleft;
-            cur->dst_y += atop;
+            cur->dst_x = left;
+            cur->dst_y = top;
             cur->w = w;
             cur->h = h;
             cur->stride = ns;
+        }
+
+        // Blend together, a clip with parts is empty outside of them
+        const Bitmap whole = { .w = bw, .h = bh };
+        for (size_t i = 0; i < FFMAX(clip_bm->n_parts, 1); i++) {
+            const Bitmap *part = clip_bm->n_parts ? &clip_bm->parts[i] : &whole;
+            int x = FFMAX(left, bx + part->left), y = FFMAX(top, by + part->top);
+            w = FFMIN(right,  bx + part->left + part->w) - x;
+            h = FFMIN(bottom, by + part->top  + part->h) - y;
+            if (w <= 0 || h <= 0)
+                continue;
+            unsigned char *dst = nbuffer + (y - cur->dst_y) * cur->stride + x - cur->dst_x;
+            unsigned char *mask = bbuffer + (y - by) * bs + x - bx;
+            if (state->clip_drawing_mode)
+                ENGINE_CALL(&render_priv->engine, imul_bitmaps, dst, cur->stride, mask, bs, w, h);
+            else
+                ENGINE_CALL(&render_priv->engine, mul_bitmaps, dst, cur->stride,
+                            abuffer + (y - ay) * as + x - ax, as, mask, bs, w, h);
         }
 
         ASS_ImagePriv *priv = (ASS_ImagePriv *) cur;
@@ -2830,10 +2834,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
             int y = k->bitmaps[i].pos.y + src->top  - dst->top;
             assert(x >= 0 && x + src->w <= dst->w);
             assert(y >= 0 && y + src->h <= dst->h);
-            unsigned char *buf = dst->buffer + y * dst->stride + x;
-            ENGINE_CALL(&render_priv->engine, add_bitmaps, buf, dst->stride,
-                                            src->buffer, src->stride,
-                                            src->w, src->h);
+            ass_add_bitmap(&render_priv->engine, dst->buffer, dst->stride, dst->h, src, x, y);
         }
     }
     if (!bord && n_bm_o == 1) {
@@ -2855,10 +2856,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
             int y = k->bitmaps[i].pos_o.y + src->top  - dst->top;
             assert(x >= 0 && x + src->w <= dst->w);
             assert(y >= 0 && y + src->h <= dst->h);
-            unsigned char *buf = dst->buffer + y * dst->stride + x;
-            ENGINE_CALL(&render_priv->engine, add_bitmaps, buf, dst->stride,
-                                            src->buffer, src->stride,
-                                            src->w, src->h);
+            ass_add_bitmap(&render_priv->engine, dst->buffer, dst->stride, dst->h, src, x, y);
         }
     }
 

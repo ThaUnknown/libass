@@ -143,29 +143,39 @@ int32_t ass_split_height(int32_t w, int32_t h)
 }
 
 /**
+ * \brief Add a bitmap to rows of pixels
+ * \param x, y position of the bitmap, it can start above and end below the rows
+ */
+void ass_add_bitmap(const BitmapEngine *engine, uint8_t *rows, ptrdiff_t stride, int32_t n_rows,
+                    const Bitmap *bm, int32_t x, int32_t y)
+{
+    int32_t top = FFMAX(-y, 0), h = FFMIN(n_rows - y, bm->h) - top;
+    if (h <= 0 || bm->w <= 0)
+        return;
+    for (size_t i = 0; i < bm->n_parts; i++)
+        ass_add_bitmap(engine, rows, stride, n_rows, &bm->parts[i],
+                       x + bm->parts[i].left, y + bm->parts[i].top);
+    if (!bm->n_parts)
+        ENGINE_CALL(engine, add_bitmaps, rows + (y + top) * stride + x, stride,
+                    bm->buffer + top * bm->stride, bm->stride, bm->w, h);
+}
+
+/**
  * \brief Add the parts of some rows that are not empty to a bitmap
  * Most of a rotated line or a large outline is empty. Without these areas there
  * is less to store, clip, upload and draw.
  * \param rows row y of the bitmap, copied if the bitmap has no buffer
- * \param tmp memory for one row
+ * \param used_pixels the rows combined
  */
 bool ass_split_rows(const BitmapEngine *engine, Bitmap *bm, uint8_t *rows, ptrdiff_t stride,
-                    int32_t y, int32_t y_max, void *tmp)
+                    int32_t y, int32_t y_max, const void *used_pixels)
 {
     int blocks = (bm->w + SPLIT_BLOCK - 1) / SPLIT_BLOCK;
     size_t max_parts = (bm->h / ass_split_height(bm->w, bm->h) + 1) * (blocks / SPLIT_GAP + 1);
     if (!bm->parts && !ASS_REALLOC_ARRAY(bm->parts, max_parts))
         return false;
 
-    uint64_t *used = tmp;
-    memset(used, 0, blocks * SPLIT_BLOCK);
-    for (int row = 0; row < y_max - y; row++)
-        for (int i = 0; i < blocks * 2; i++) {
-            uint64_t pixels;
-            memcpy(&pixels, rows + row * stride + i * 8, 8);
-            used[i] |= pixels;
-        }
-
+    const uint64_t *used = used_pixels;
     for (int i = 0, end; i < blocks; i = end + 1) {
         end = i;
         if (!(used[2 * i] | used[2 * i + 1]))
@@ -179,8 +189,10 @@ bool ass_split_rows(const BitmapEngine *engine, Bitmap *bm, uint8_t *rows, ptrdi
         if (!bm->buffer) {
             if (!ass_alloc_bitmap(engine, &part, w, y_max - y, false))
                 return false;
+            // a constant size, because memcpy() of a short row is a slow call
             for (int row = 0; row < part.h; row++)
-                memcpy(part.buffer + row * part.stride, rows + row * stride + x, part.stride);
+                for (int i = 0; i < part.stride; i += SPLIT_BLOCK)
+                    memcpy(part.buffer + row * part.stride + i, rows + row * stride + x + i, SPLIT_BLOCK);
         }
         bm->parts[bm->n_parts++] = part;
     }
@@ -189,13 +201,26 @@ bool ass_split_rows(const BitmapEngine *engine, Bitmap *bm, uint8_t *rows, ptrdi
 
 void ass_split_bitmap(const BitmapEngine *engine, Bitmap *bm, ASS_ScratchBuffer *scratch)
 {
-    void *tmp;
+    uint64_t *used;
+    ptrdiff_t stride = bm->stride;
     if (!bm->buffer || ass_split_height(bm->w, bm->h) == bm->h ||
-            !(tmp = ass_scratch_alloc(scratch, bm->stride)))
+            !(used = ass_scratch_alloc(scratch, stride)))
         return;
-    for (int32_t y = 0; y < bm->h; y += SPLIT_ROWS)
-        ass_split_rows(engine, bm, bm->buffer + y * bm->stride, bm->stride,
-                       y, FFMIN(y + SPLIT_ROWS, bm->h), tmp);
+    for (int32_t y = 0, y_max; y < bm->h; y = y_max) {
+        uint8_t *rows = bm->buffer + y * stride;
+        y_max = FFMIN(y + SPLIT_ROWS, bm->h);
+        memset(used, 0, stride);
+        // 8 pixels at a time, the build without SIMD needs it
+        for (ptrdiff_t i = 0; i < (y_max - y) * stride; i += stride)
+            for (ptrdiff_t x = 0; x < stride / 8; x++) {
+                uint64_t pixels;
+                memcpy(&pixels, rows + i + x * 8, 8);
+                used[x] |= pixels;
+            }
+        // without the list of parts, the whole bitmap is drawn
+        if (!ass_split_rows(engine, bm, rows, stride, y, y_max, used))
+            return;
+    }
 }
 
 bool ass_copy_bitmap(const BitmapEngine *engine, Bitmap *dst, const Bitmap *src)
@@ -204,10 +229,14 @@ bool ass_copy_bitmap(const BitmapEngine *engine, Bitmap *dst, const Bitmap *src)
         memset(dst, 0, sizeof(*dst));
         return true;
     }
-    if (!ass_alloc_bitmap(engine, dst, src->w, src->h, false))
+    if (!ass_alloc_bitmap(engine, dst, src->w, src->h, src->n_parts))
         return false;
     dst->left = src->left;
     dst->top  = src->top;
+    if (src->n_parts) {
+        ass_add_bitmap(engine, dst->buffer, dst->stride, dst->h, src, 0, 0);
+        return true;
+    }
     if (dst->stride == src->stride) {
         memcpy(dst->buffer, src->buffer, src->stride * src->h);
         return true;
@@ -221,6 +250,30 @@ bool ass_copy_bitmap(const BitmapEngine *engine, Bitmap *dst, const Bitmap *src)
     return true;
 }
 
+// Add the runs of tiles that are not empty. The buffer has no pixels outside of them.
+static bool split_tiles(Bitmap *bm, const uint8_t *empty, size_t tiles, int size)
+{
+    if (!ASS_REALLOC_ARRAY(bm->parts, tiles + 1))
+        return false;
+    // One part must exist, a bitmap without parts has pixels everywhere
+    bm->parts[bm->n_parts++] = (Bitmap) { 0, 0, 0, FFMIN(size, bm->h), bm->stride, bm->buffer };
+    int columns = bm->stride / size;
+    for (size_t i = 0; i < tiles; i++) {
+        if (empty[i])
+            continue;
+        int32_t x = i % columns * size, y = i / columns * size, x_max = FFMIN(x + size, bm->w);
+        Bitmap *last = &bm->parts[bm->n_parts - 1];
+        if (last->top == y && last->left + last->w == x)
+            last->w = x_max - last->left;
+        else
+            bm->parts[bm->n_parts++] = (Bitmap) {
+                x, y, x_max - x, FFMIN(size, bm->h - y), bm->stride, bm->buffer + y * bm->stride + x
+            };
+    }
+    return true;
+}
+
+// The pixels of a large sparse bitmap are only in its parts
 bool ass_outline_to_bitmap(RenderContext *state, Bitmap *bm,
                            ASS_Outline *outline1, ASS_Outline *outline2)
 {
@@ -261,6 +314,13 @@ bool ass_outline_to_bitmap(RenderContext *state, Bitmap *bm,
     bm->left = x_min;
     bm->top  = y_min;
 
+    size_t tiles = (size_t) tile_w * tile_h >> 2 * render_priv->engine.tile_order;
+    rst->bitmap = bm->buffer;
+    rst->empty = ass_split_height(w, h) != h ?
+        ass_scratch_alloc(&state->scratch_buffer, tiles) : NULL;
+    if (rst->empty)
+        memset(rst->empty, 0, tiles);
+
     if (!ass_rasterizer_fill(&render_priv->engine, rst, bm->buffer,
                              x_min, y_min, bm->stride, tile_h, bm->stride)) {
         ass_msg(render_priv->library, MSGL_WARN, "Failed to rasterize glyph!\n");
@@ -272,6 +332,10 @@ bool ass_outline_to_bitmap(RenderContext *state, Bitmap *bm,
     bm->w = w;
     bm->h = h;
 
+    if (rst->empty && !split_tiles(bm, rst->empty, tiles, mask + 1)) {
+        ass_free_bitmap(bm);
+        return false;
+    }
     return true;
 }
 

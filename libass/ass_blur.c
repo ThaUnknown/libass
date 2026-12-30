@@ -165,6 +165,8 @@ static void find_best_method(BlurMethod *blur, double r2)
         blur->coeff[i] = (int) (0x10000 * mu[i] + 0.5);
 }
 
+enum { SRC_ROWS = 16 };     // a loop over all pieces is slow, so combine more than one row
+
 /**
  * \brief Combine bitmaps and blur the result row by row
  * \param bm in: area of the pieces, out: result
@@ -175,13 +177,16 @@ bool ass_blur_pieces(const BitmapEngine *engine, Bitmap *bm, const BitmapPiece *
                      size_t count, double r2x, double r2y, bool split, ASS_ScratchBuffer *scratch)
 {
 #if defined(__wasm_simd128__)
+    // a larger blur needs downscaling, a larger area fails in ass_alloc_bitmap()
+    if (r2x > 6.8 || r2y > 6.8 || (int64_t) bm->w * bm->h > INT_MAX ||
+            engine->stripe_pack != ass_stripe_pack16_wasm)
+        return false;
+
     BlurMethod x, y;
     find_best_method(&x, r2x);
     if (r2y == r2x)
         y = x;
     else find_best_method(&y, r2y);
-    if (x.level || y.level || engine->stripe_pack != ass_stripe_pack16_wasm)
-        return false;
 
     // the outer taps are zero for a small blur
     BlurRows blur = {
@@ -191,35 +196,34 @@ bool ass_blur_pieces(const BitmapEngine *engine, Bitmap *bm, const BitmapPiece *
     int32_t src_h = bm->h, w = bm->w + 2 * blur.nx, h = src_h + 2 * blur.ny;
     blur.width = ass_align(16, w);
     size_t stride = ass_align(BLUR_CHUNK, w), rows = split ? ass_split_height(w, h) : 0;
-    uint8_t *src = ass_scratch_alloc(scratch, (rows + 3) * stride + 16 +
+    size_t src_stride = stride + 16;
+    uint8_t *src = ass_scratch_alloc(scratch, SRC_ROWS * src_stride + (rows + 2) * stride +
                                               2 * ASS_BLUR_ROWS_TMP(stride, blur.ny));
     Bitmap out = { bm->left - blur.nx, bm->top - blur.ny, w, h };
-    // 3 more rows, the padding of a row can overwrite the ones after it
-    if (!src || (!split && !ass_alloc_bitmap(engine, &out, w, h + 3, false)))
+    if (!src || (!split && !ass_alloc_bitmap(engine, &out, w, h, true)))
         return false;
-    out.h = h;
-    // 16 zeros, the source row, 2 rows for used and flat, and the output rows
-    memset(src, 0, 16);
-    src += 16;
-    uint8_t *used = src + stride, *band = used + 2 * stride;
-    blur.flat = (FlatChunk *) (used + stride);
+    // the source rows, 2 rows for flat and used, and the output rows
+    blur.flat = (FlatChunk *) (src + SRC_ROWS * src_stride);
+    blur.used = (uint8_t *) blur.flat + stride;
+    uint8_t *band = blur.used + stride;
+    memset(blur.used, 0, (rows + 1) * stride);
     ass_blur_rows_init(&blur, stride, (int16_t *) (band + rows * stride));
 
     for (int32_t row = 0; row < h; row++) {
-        memset(src, 0, stride);
-        for (size_t i = 0; i < count && row < src_h; i++) {
-            const Bitmap *piece = pieces[i].bm;
-            int32_t piece_y = row - pieces[i].y;
-            if (piece_y >= 0 && piece_y < piece->h)
-                ENGINE_CALL(engine, add_bitmaps, src + pieces[i].x, stride,
-                            piece->buffer + piece_y * piece->stride, piece->stride, piece->w, 1);
+        if (row % SRC_ROWS == 0) {
+            memset(src, 0, SRC_ROWS * src_stride);
+            for (size_t i = 0; i < count; i++)
+                ass_add_bitmap(engine, src + 16, src_stride, SRC_ROWS,
+                               pieces[i].bm, pieces[i].x, pieces[i].y - row);
         }
         ass_blur_next_row(&blur, split ? band + row % rows * stride : out.buffer + row * out.stride,
-                          row < src_h ? src : NULL);
-        if (split && (row % rows == rows - 1 || row == h - 1) &&
-                !ass_split_rows(engine, &out, band, stride, row - row % rows, row + 1, used)) {
-            ass_free_bitmap(&out);
-            return false;
+                          row < src_h ? src + row % SRC_ROWS * src_stride + 16 : NULL);
+        if (split && (row % rows == rows - 1 || row == h - 1)) {
+            if (!ass_split_rows(engine, &out, band, stride, row - row % rows, row + 1, blur.used)) {
+                ass_free_bitmap(&out);
+                return false;
+            }
+            memset(blur.used, 0, (rows + 1) * stride);
         }
     }
     *bm = out;

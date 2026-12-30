@@ -33,8 +33,8 @@ typedef struct bitmap {
     int32_t w, h;         // width, height
     ptrdiff_t stride;
     uint8_t *buffer;      // h * stride buffer
-    // Areas that are not empty, relative to this bitmap. They own their buffers
-    // if this bitmap has none.
+    // If there are any, only these areas have pixels. They are relative to this
+    // bitmap, and own their buffers if this bitmap has none.
     struct bitmap *parts;
     size_t n_parts;
 } Bitmap;
@@ -49,9 +49,11 @@ bool ass_alloc_bitmap(const BitmapEngine *engine, Bitmap *bm, int32_t w, int32_t
 bool ass_realloc_bitmap(const BitmapEngine *engine, Bitmap *bm, int32_t w, int32_t h);
 bool ass_copy_bitmap(const BitmapEngine *engine, Bitmap *dst, const Bitmap *src);
 void ass_free_bitmap(Bitmap *bm);
+void ass_add_bitmap(const BitmapEngine *engine, uint8_t *rows, ptrdiff_t stride, int32_t n_rows,
+                    const Bitmap *bm, int32_t x, int32_t y);
 int32_t ass_split_height(int32_t w, int32_t h);
 bool ass_split_rows(const BitmapEngine *engine, Bitmap *bm, uint8_t *rows, ptrdiff_t stride,
-                    int32_t y, int32_t y_max, void *tmp);
+                    int32_t y, int32_t y_max, const void *used_pixels);
 void ass_split_bitmap(const BitmapEngine *engine, Bitmap *bm, ASS_ScratchBuffer *scratch);
 
 struct render_context;

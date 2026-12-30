@@ -2751,29 +2751,51 @@ int ass_be_padding(int be)
 
 static _Atomic AtomicInt composite_cache_id;
 
-// Blur text without border and shadow, without a buffer for the whole text
-static bool blur_glyphs(RenderContext *state, const CompositeHashKey *k, Bitmap *bm,
-                        const ASS_Rect *rect, double r2x, double r2y)
+/**
+ * \brief Combine the glyphs or their borders, and blur the result
+ * \param split no later step needs the whole bitmap, see ass_blur_pieces()
+ */
+static void combine_bitmaps(RenderContext *state, const CompositeHashKey *k,
+                            Bitmap *bm, bool border, bool blur, bool split)
 {
+    const BitmapEngine *engine = &state->renderer->engine;
     BitmapPiece *pieces = ass_realloc_array(NULL, k->bitmap_count, sizeof(*pieces));
     if (!pieces)
-        return false;
+        return;
+
+    ASS_Rect rect;
+    rectangle_reset(&rect);
     size_t count = 0;
     for (size_t i = 0; i < k->bitmap_count; i++) {
         const BitmapRef *ref = &k->bitmaps[i];
-        if (ref->bm)
-            pieces[count++] = (BitmapPiece) {
-                ref->bm, ref->pos.x + ref->bm->left - rect->x_min,
-                ref->pos.y + ref->bm->top - rect->y_min
-            };
+        const Bitmap *src = border ? ref->bm_o : ref->bm;
+        ASS_Vector pos = border ? ref->pos_o : ref->pos;
+        if (!src)
+            continue;
+        rectangle_combine(&rect, src, pos);
+        pieces[count++] = (BitmapPiece) { src, pos.x + src->left, pos.y + src->top };
     }
-    Bitmap area = { rect->x_min, rect->y_min, rect->x_max - rect->x_min, rect->y_max - rect->y_min };
-    bool done = ass_blur_pieces(&state->renderer->engine, &area, pieces, count,
-                                r2x, r2y, true, &state->scratch_buffer);
-    if (done)
+
+    int be = k->filter.be, bord = ass_be_padding(be);
+    double r2x = blur ? restore_blur(k->filter.blur_x) : 0;
+    double r2y = blur ? restore_blur(k->filter.blur_y) : 0;
+    Bitmap area = {
+        rect.x_min - bord, rect.y_min - bord,
+        rect.x_max - rect.x_min + 2 * bord, rect.y_max - rect.y_min + 2 * bord
+    };
+    if (count && !be && (r2x > 0.001 || r2y > 0.001) &&
+            ass_blur_pieces(engine, &area, pieces, count, r2x, r2y, split, &state->scratch_buffer)) {
         *bm = area;
+    } else if (count && ass_alloc_bitmap(engine, bm, area.w, area.h, true)) {
+        bm->left = area.left;
+        bm->top  = area.top;
+        for (size_t i = 0; i < count; i++)
+            ass_add_bitmap(engine, bm->buffer, bm->stride, bm->h, pieces[i].bm,
+                           pieces[i].x - bm->left, pieces[i].y - bm->top);
+        if (blur)
+            ass_synth_blur(engine, bm, be, r2x, r2y, &state->scratch_buffer);
+    }
     free(pieces);
-    return done;
 }
 
 size_t ass_composite_construct(void *key, void *value, void *priv)
@@ -2786,86 +2808,11 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
     v->id = (uint32_t)atomic_fetch_add_explicit(&composite_cache_id, 1,
                                                 memory_order_relaxed) + 1;
 
-    ASS_Rect rect, rect_o;
-    rectangle_reset(&rect);
-    rectangle_reset(&rect_o);
-
-    size_t n_bm = 0, n_bm_o = 0;
-    BitmapRef *last = NULL, *last_o = NULL;
-    for (int i = 0; i < k->bitmap_count; i++) {
-        BitmapRef *ref = &k->bitmaps[i];
-        if (ref->bm) {
-            rectangle_combine(&rect, ref->bm, ref->pos);
-            last = ref;
-            n_bm++;
-        }
-        if (ref->bm_o) {
-            rectangle_combine(&rect_o, ref->bm_o, ref->pos_o);
-            last_o = ref;
-            n_bm_o++;
-        }
-    }
-
-    double r2x = restore_blur(k->filter.blur_x);
-    double r2y = restore_blur(k->filter.blur_y);
-    if (n_bm && !n_bm_o && !k->filter.be && (r2x > 0.001 || r2y > 0.001) &&
-            !(k->filter.flags & ~FILTER_FILL_IN_BORDER) &&
-            blur_glyphs(state, k, &v->bm, &rect, r2x, r2y))
-        return sizeof(CompositeHashKey) + sizeof(CompositeHashValue) +
-            k->bitmap_count * sizeof(BitmapRef) + bitmap_size(&v->bm);
-
-    int bord = ass_be_padding(k->filter.be);
-    if (!bord && n_bm == 1) {
-        ass_copy_bitmap(&render_priv->engine, &v->bm, last->bm);
-        v->bm.left += last->pos.x;
-        v->bm.top  += last->pos.y;
-    } else if (n_bm && ass_alloc_bitmap(&render_priv->engine, &v->bm,
-                                        rect.x_max - rect.x_min + 2 * bord,
-                                        rect.y_max - rect.y_min + 2 * bord,
-                                        true)) {
-        Bitmap *dst = &v->bm;
-        dst->left = rect.x_min - bord;
-        dst->top  = rect.y_min - bord;
-        for (int i = 0; i < k->bitmap_count; i++) {
-            Bitmap *src = k->bitmaps[i].bm;
-            if (!src)
-                continue;
-            int x = k->bitmaps[i].pos.x + src->left - dst->left;
-            int y = k->bitmaps[i].pos.y + src->top  - dst->top;
-            assert(x >= 0 && x + src->w <= dst->w);
-            assert(y >= 0 && y + src->h <= dst->h);
-            ass_add_bitmap(&render_priv->engine, dst->buffer, dst->stride, dst->h, src, x, y);
-        }
-    }
-    if (!bord && n_bm_o == 1) {
-        ass_copy_bitmap(&render_priv->engine, &v->bm_o, last_o->bm_o);
-        v->bm_o.left += last_o->pos_o.x;
-        v->bm_o.top  += last_o->pos_o.y;
-    } else if (n_bm_o && ass_alloc_bitmap(&render_priv->engine, &v->bm_o,
-                                          rect_o.x_max - rect_o.x_min + 2 * bord,
-                                          rect_o.y_max - rect_o.y_min + 2 * bord,
-                                          true)) {
-        Bitmap *dst = &v->bm_o;
-        dst->left = rect_o.x_min - bord;
-        dst->top  = rect_o.y_min - bord;
-        for (int i = 0; i < k->bitmap_count; i++) {
-            Bitmap *src = k->bitmaps[i].bm_o;
-            if (!src)
-                continue;
-            int x = k->bitmaps[i].pos_o.x + src->left - dst->left;
-            int y = k->bitmaps[i].pos_o.y + src->top  - dst->top;
-            assert(x >= 0 && x + src->w <= dst->w);
-            assert(y >= 0 && y + src->h <= dst->h);
-            ass_add_bitmap(&render_priv->engine, dst->buffer, dst->stride, dst->h, src, x, y);
-        }
-    }
-
     int flags = k->filter.flags;
-    if (!(flags & FILTER_NONZERO_BORDER) || (flags & FILTER_BORDER_STYLE_3))
-        ass_synth_blur(&render_priv->engine, &v->bm,
-                       k->filter.be, r2x, r2y, &state->scratch_buffer);
-    ass_synth_blur(&render_priv->engine, &v->bm_o,
-                   k->filter.be, r2x, r2y, &state->scratch_buffer);
+    combine_bitmaps(state, k, &v->bm, false,
+                    !(flags & FILTER_NONZERO_BORDER) || (flags & FILTER_BORDER_STYLE_3),
+                    !(flags & ~FILTER_FILL_IN_BORDER));
+    combine_bitmaps(state, k, &v->bm_o, true, true, false);
 
     if (!(flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW))
         ass_fix_outline(&render_priv->engine, &v->bm, &v->bm_o);

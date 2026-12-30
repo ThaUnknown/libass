@@ -229,14 +229,10 @@ bool ass_copy_bitmap(const BitmapEngine *engine, Bitmap *dst, const Bitmap *src)
         memset(dst, 0, sizeof(*dst));
         return true;
     }
-    if (!ass_alloc_bitmap(engine, dst, src->w, src->h, src->n_parts))
+    if (!ass_alloc_bitmap(engine, dst, src->w, src->h, false))
         return false;
     dst->left = src->left;
     dst->top  = src->top;
-    if (src->n_parts) {
-        ass_add_bitmap(engine, dst->buffer, dst->stride, dst->h, src, 0, 0);
-        return true;
-    }
     if (dst->stride == src->stride) {
         memcpy(dst->buffer, src->buffer, src->stride * src->h);
         return true;

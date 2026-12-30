@@ -195,6 +195,7 @@ bool ass_blur_pieces(const BitmapEngine *engine, Bitmap *bm, const BitmapPiece *
     };
     int32_t src_h = bm->h, w = bm->w + 2 * blur.nx, h = src_h + 2 * blur.ny;
     blur.width = ass_align(16, w);
+    split = split && ass_split_height(w, h) < h;
     size_t stride = ass_align(BLUR_CHUNK, w), rows = split ? ass_split_height(w, h) : 0;
     size_t src_stride = stride + 16;
     uint8_t *src = ass_scratch_alloc(scratch, SRC_ROWS * src_stride + (rows + 2) * stride +
@@ -214,7 +215,7 @@ bool ass_blur_pieces(const BitmapEngine *engine, Bitmap *bm, const BitmapPiece *
             memset(src, 0, SRC_ROWS * src_stride);
             for (size_t i = 0; i < count; i++)
                 ass_add_bitmap(engine, src + 16, src_stride, SRC_ROWS,
-                               pieces[i].bm, pieces[i].x, pieces[i].y - row);
+                               pieces[i].bm, pieces[i].x - bm->left, pieces[i].y - bm->top - row);
         }
         ass_blur_next_row(&blur, split ? band + row % rows * stride : out.buffer + row * out.stride,
                           row < src_h ? src + row % SRC_ROWS * src_stride + 16 : NULL);
@@ -242,7 +243,7 @@ bool ass_gaussian_blur(const BitmapEngine *engine, Bitmap *bm,
                        double r2x, double r2y, ASS_ScratchBuffer *scratch)
 {
     Bitmap blurred = *bm;
-    if (ass_blur_pieces(engine, &blurred, &(BitmapPiece) { bm, 0, 0 }, 1, r2x, r2y, false, scratch)) {
+    if (ass_blur_pieces(engine, &blurred, &(BitmapPiece) { bm, bm->left, bm->top }, 1, r2x, r2y, false, scratch)) {
         ass_free_bitmap(bm);
         *bm = blurred;
         return true;

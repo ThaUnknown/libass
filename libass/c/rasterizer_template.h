@@ -110,6 +110,24 @@ void SUFFIX(ass_fill_halfplane_tile)(uint8_t *buf, ptrdiff_t stride,
  * Store clamped absolute value from internal buffer into result buffer.
  */
 
+/*
+ * Add clamp(v + offs1) + clamp(v + offs2) with v = (c - va[x]) * w >> 16 to a row,
+ * offs1 >= offs2. v only falls from the full side of the edge to the empty side,
+ * so stop at the first empty pixel.
+ */
+static inline void SUFFIX(add_edge)(int16_t res[TILE_SIZE], const int16_t va[TILE_SIZE],
+                                    int c, int w, int offs1, int offs2, int size, int shift)
+{
+    int step = va[1] < 0 ? -1 : 1;
+    for (int x = step < 0 ? TILE_SIZE - 1 : 0; x >= 0 && x < TILE_SIZE; x += step) {
+        int v = (c - va[x]) * w >> 16;
+        if (v + offs1 <= 0)
+            break;
+        res[x] += v + offs2 >= size ? 2 * size >> shift :
+            (FFMIN(v + offs1, size) + FFMAX(v + offs2, 0)) >> shift;
+    }
+}
+
 // Render top/bottom line of the trapezoid with antialiasing
 static inline void SUFFIX(update_border_line)(int16_t res[TILE_SIZE],
                                               int16_t abs_a, const int16_t va[TILE_SIZE],
@@ -127,15 +145,7 @@ static inline void SUFFIX(update_border_line)(int16_t res[TILE_SIZE],
     int16_t offs1 = size - ((base + dc) * (int32_t) w >> 16);
     int16_t offs2 = size - ((base - dc) * (int32_t) w >> 16);
 
-    size <<= 1;
-    for (int x = 0; x < TILE_SIZE; x++) {
-        int16_t cw = (c - va[x]) * (int32_t) w >> 16;
-        int16_t c1 = cw + offs1;
-        int16_t c2 = cw + offs2;
-        c1 = FFMINMAX(c1, 0, size);
-        c2 = FFMINMAX(c2, 0, size);
-        res[x] += c1 + c2;
-    }
+    SUFFIX(add_edge)(res, va, c, w, offs2, offs1, 2 * size, 0);
 }
 
 void SUFFIX(ass_fill_generic_tile)(uint8_t *restrict buf, ptrdiff_t stride,
@@ -198,13 +208,7 @@ void SUFFIX(ass_fill_generic_tile)(uint8_t *restrict buf, ptrdiff_t stride,
             c -= b;
         }
         for (int y = up; y < dn; y++) {
-            for (int x = 0; x < TILE_SIZE; x++) {
-                int16_t c1 = c - va[x] + dc1;
-                int16_t c2 = c - va[x] + dc2;
-                c1 = FFMINMAX(c1, 0, FULL_VALUE);
-                c2 = FFMINMAX(c2, 0, FULL_VALUE);
-                res[y][x] += (c1 + c2) >> (7 - TILE_ORDER);
-            }
+            SUFFIX(add_edge)(res[y], va, c, 1 << 16, dc1, dc2, FULL_VALUE, 7 - TILE_ORDER);
             c -= b;
         }
         if (dn_pos)

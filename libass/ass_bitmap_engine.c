@@ -40,14 +40,24 @@
  * (libass ships no wasm SIMD). Every kernel below is a bit-exact port of its
  * `_c` reference, validated byte-for-byte by the fuzz harnesses under build/.
  *
- * Blend kernels: 16 bytes/iter with a scalar tail for width % 16.
+ * Blend kernels: 16 bytes/iter with a tail for width % 16.
  */
+
+// first n bytes set, n in [0, 16]
+static inline v128_t edge_mask_wasm(size_t n)
+{
+    const v128_t index = wasm_i8x16_make(0, 1, 2, 3, 4, 5, 6, 7,
+                                         8, 9, 10, 11, 12, 13, 14, 15);
+    return wasm_u8x16_lt(index, wasm_i8x16_splat(n));
+}
 
 void ass_add_bitmaps_wasm(uint8_t *restrict dst, ptrdiff_t dst_stride,
                           const uint8_t *restrict src, ptrdiff_t src_stride,
                           size_t width, size_t height)
 {
     size_t w16 = width & ~(size_t) 15;
+    // bitmaps have at least 16 more bytes, but the padding of src can have pixels
+    const v128_t edge = edge_mask_wasm(width % 16);
     uint8_t *end = dst + dst_stride * height;
     while (dst < end) {
         size_t x = 0;
@@ -57,9 +67,9 @@ void ass_add_bitmaps_wasm(uint8_t *restrict dst, ptrdiff_t dst_stride,
             v128_t s = wasm_v128_load(src + x);
             wasm_v128_store(dst + x, wasm_u8x16_add_sat(d, s));
         }
-        for (; x < width; x++) {
-            unsigned out = dst[x] + src[x];
-            dst[x] = out < 255 ? out : 255;
+        if (x < width) {
+            v128_t s = wasm_v128_and(wasm_v128_load(src + x), edge);
+            wasm_v128_store(dst + x, wasm_u8x16_add_sat(wasm_v128_load(dst + x), s));
         }
         dst += dst_stride;
         src += src_stride;
@@ -644,26 +654,20 @@ void ass_blur8_horz16_wasm(int16_t *restrict dst, const int16_t *restrict src,
  * SEGFLAG_* from ass_rasterizer.h. RESCALE/FULL_VALUE are redefined locally
  * (the template #undef's them) under RK32_ names.
  */
-#ifndef FFMAX
-#define FFMAX(a,b) ((a) > (b) ? (a) : (b))
-#endif
-#ifndef FFMIN
-#define FFMIN(a,b) ((a) > (b) ? (b) : (a))
-#endif
 #define RK32_FULL_VALUE  (1 << (14 - 5))
 #define RK32_RESCALE_AB(ab, scale) \
     (((ab) * (int64_t)(scale) + ((int64_t)1 << (45 + 5))) >> (46 + 5))
 #define RK32_RESCALE_C(c, scale) \
     (((int32_t)((c) >> (7 + 5)) * (int64_t)(scale) + ((int64_t)1 << 44)) >> 45)
 
-// (c - va[x]) * w >> 16. The line crosses the tile, so the difference fits in
-// int16. The x86 version relies on that too.
+// (c - va[x]) * w >> 16 for an even w. The line crosses the tile, so the
+// difference fits in int16. The x86 version relies on that too. The Q15 product
+// is rounded, 1 too much if the low half of the full product is negative.
 static inline v128_t rk32_cw(v128_t cv, v128_t vav, v128_t w)
 {
     v128_t diff = wasm_i16x8_sub(cv, vav);
-    return wasm_i16x8_shuffle(wasm_i32x4_extmul_low_i16x8(diff, w),
-                              wasm_i32x4_extmul_high_i16x8(diff, w),
-                              1, 3, 5, 7, 9, 11, 13, 15);
+    return wasm_i16x8_add(wasm_i16x8_q15mulr_sat(diff, wasm_i16x8_shr(w, 1)),
+                          wasm_i16x8_shr(wasm_i16x8_mul(diff, w), 15));
 }
 
 static inline void rk32_update_border_line(int16_t res[32], int16_t abs_a, const int16_t va[32],
@@ -726,20 +730,16 @@ void ass_fill_generic_tile32_wasm(uint8_t *restrict buf, ptrdiff_t stride,
             rk32_update_border_line(res[up], abs_a, va, b, abs_b, c, up_pos, 64); up++; c -= b;
         }
         {
-            v128_t dc1v = wasm_i16x8_splat(dc1);
-            v128_t dc2v = wasm_i16x8_splat(dc2);
             v128_t zero = wasm_i16x8_splat(0);
             v128_t fullv = wasm_i16x8_splat(RK32_FULL_VALUE);
             for (int y = up; y < dn; y++) {
-                v128_t cv = wasm_i16x8_splat(c);
+                v128_t c1v = wasm_i16x8_splat(c + dc1);
+                v128_t c2v = wasm_i16x8_splat(c + dc2);
                 for (int x = 0; x < 32; x += 8) {
+                    // wraps mod 2^16, identical to the scalar
                     v128_t vav = wasm_v128_load(va + x);
-                    // c - va[x] truncates to int16 here, matching the int16
-                    // assignment to c1/c2 in the scalar (mod 2^16); the +dc add
-                    // also wraps mod 2^16, identical to the scalar.
-                    v128_t cmv = wasm_i16x8_sub(cv, vav);
-                    v128_t c1 = wasm_i16x8_add(cmv, dc1v);
-                    v128_t c2 = wasm_i16x8_add(cmv, dc2v);
+                    v128_t c1 = wasm_i16x8_sub(c1v, vav);
+                    v128_t c2 = wasm_i16x8_sub(c2v, vav);
                     c1 = wasm_i16x8_min(wasm_i16x8_max(c1, zero), fullv);
                     c2 = wasm_i16x8_min(wasm_i16x8_max(c2, zero), fullv);
                     v128_t sum = wasm_i16x8_shr(wasm_i16x8_add(c1, c2), (7 - 5));
@@ -755,19 +755,11 @@ void ass_fill_generic_tile32_wasm(uint8_t *restrict buf, ptrdiff_t stride,
     for (int y = 0; y < 32; y++) {
         cur += delta[y];
         v128_t curv = wasm_i16x8_splat(cur);
-        v128_t c255 = wasm_i16x8_splat(255);
-        v128_t zero = wasm_i16x8_splat(0);
         for (int x = 0; x < 32; x += 16) {
-            v128_t r0 = wasm_v128_load(res[y] + x);
-            v128_t r1 = wasm_v128_load(res[y] + x + 8);
-            v128_t v0 = wasm_i16x8_add(r0, curv);
-            v128_t v1 = wasm_i16x8_add(r1, curv);
-            // abs(val) == max(val, -val); -val via 0 - val (int16 wrap matches scalar)
-            v0 = wasm_i16x8_max(v0, wasm_i16x8_sub(zero, v0));
-            v1 = wasm_i16x8_max(v1, wasm_i16x8_sub(zero, v1));
-            v0 = wasm_i16x8_min(v0, c255);
-            v1 = wasm_i16x8_min(v1, c255);
-            wasm_v128_store(buf + x, wasm_u8x16_narrow_i16x8(v0, v1));
+            v128_t v0 = wasm_i16x8_add(wasm_v128_load(res[y] + x), curv);
+            v128_t v1 = wasm_i16x8_add(wasm_v128_load(res[y] + x + 8), curv);
+            // the narrow does the FFMIN(val, 255)
+            wasm_v128_store(buf + x, wasm_u8x16_narrow_i16x8(wasm_i16x8_abs(v0), wasm_i16x8_abs(v1)));
         }
         buf += stride;
     }
@@ -800,7 +792,6 @@ void ass_fill_halfplane_tile32_wasm(uint8_t *buf, ptrdiff_t stride,
     for (int x = 0; x < 32; x++) { va1[x] = aa * x - delta; va2[x] = aa * x + delta; }
     v128_t zero = wasm_i16x8_splat(0);
     v128_t fullv = wasm_i16x8_splat(RK32_FULL_VALUE);
-    v128_t c255 = wasm_i16x8_splat(255);
     for (int y = 0; y < 32; y++) {
         v128_t ccv = wasm_i16x8_splat(cc);
         for (int x = 0; x < 32; x += 16) {
@@ -812,8 +803,8 @@ void ass_fill_halfplane_tile32_wasm(uint8_t *buf, ptrdiff_t stride,
             c1_1 = wasm_i16x8_min(wasm_i16x8_max(c1_1, zero), fullv);
             c2_0 = wasm_i16x8_min(wasm_i16x8_max(c2_0, zero), fullv);
             c2_1 = wasm_i16x8_min(wasm_i16x8_max(c2_1, zero), fullv);
-            v128_t r0 = wasm_i16x8_min(wasm_i16x8_shr(wasm_i16x8_add(c1_0, c2_0), (7 - 5)), c255);
-            v128_t r1 = wasm_i16x8_min(wasm_i16x8_shr(wasm_i16x8_add(c1_1, c2_1), (7 - 5)), c255);
+            v128_t r0 = wasm_i16x8_shr(wasm_i16x8_add(c1_0, c2_0), (7 - 5));
+            v128_t r1 = wasm_i16x8_shr(wasm_i16x8_add(c1_1, c2_1), (7 - 5));
             wasm_v128_store(buf + x, wasm_u8x16_narrow_i16x8(r0, r1));
         }
         buf += stride; cc -= bb;
@@ -971,14 +962,6 @@ static inline v128_t shift_part_wasm(v128_t src, v128_t mul)
     v128_t lo = wasm_u16x8_shr(wasm_u16x8_extmul_low_u8x16(src, mul), 6);
     v128_t hi = wasm_u16x8_shr(wasm_u16x8_extmul_high_u8x16(src, mul), 6);
     return wasm_u8x16_narrow_i16x8(lo, hi);
-}
-
-// first n bytes set, n in [0, 16]
-static inline v128_t edge_mask_wasm(size_t n)
-{
-    const v128_t index = wasm_i8x16_make(0, 1, 2, 3, 4, 5, 6, 7,
-                                         8, 9, 10, 11, 12, 13, 14, 15);
-    return wasm_u8x16_lt(index, wasm_i8x16_splat(n));
 }
 
 void ass_shift_horz_wasm(uint8_t *buf, ptrdiff_t stride,

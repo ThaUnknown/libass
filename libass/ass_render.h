@@ -95,6 +95,8 @@ typedef struct {
     int detect_collisions;
     int shift_direction;
     ASS_Event *event;
+    uint32_t text_hash;         // of a short event, see mark_repeated_text()
+    bool repeated_text;
 } EventImages;
 
 typedef enum {

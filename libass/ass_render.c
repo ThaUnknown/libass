@@ -790,15 +790,10 @@ static size_t bitmap_size(const Bitmap *bm)
     return size;
 }
 
-/**
- * Iterate through a list of bitmaps and blend with clip vector, if
- * applicable. The blended bitmaps are added to a free list which is freed
- * at the start of a new frame.
- */
-static void blend_vector_clip(RenderContext *state, ASS_Image *head)
+static const Bitmap *get_vector_clip(RenderContext *state, ASS_Vector *pos)
 {
     if (!state->clip_drawing_text.str)
-        return;
+        return NULL;
 
     ASS_Renderer *render_priv = state->renderer;
 
@@ -816,14 +811,25 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
     m[0][2] = int_to_d6(render_priv->settings.left_margin);
     m[1][2] = int_to_d6(render_priv->settings.top_margin);
 
-    ASS_Vector pos;
     BitmapHashKey key;
     key.outline = ass_cache_get(render_priv->cache.outline_cache, state->cache_client, &ol_key, render_priv);
     if (!key.outline || !key.outline->valid ||
-            !quantize_transform(m, &pos, NULL, true, &key))
-        return;
+            !quantize_transform(m, pos, NULL, true, &key))
+        return NULL;
 
-    Bitmap *clip_bm = ass_cache_get(render_priv->cache.bitmap_cache, state->cache_client, &key, state);
+    return ass_cache_get(render_priv->cache.bitmap_cache, state->cache_client, &key, state);
+}
+
+/**
+ * Iterate through a list of bitmaps and blend with clip vector, if
+ * applicable. The blended bitmaps are added to a free list which is freed
+ * at the start of a new frame.
+ */
+static void blend_vector_clip(RenderContext *state, ASS_Image *head)
+{
+    ASS_Renderer *render_priv = state->renderer;
+    ASS_Vector pos;
+    const Bitmap *clip_bm = get_vector_clip(state, &pos);
     if (!clip_bm)
         return;
 
@@ -2556,8 +2562,78 @@ static double restore_blur(int qblur)
     return sigma * sigma;
 }
 
+static inline void rectangle_combine(ASS_Rect *rect, const Bitmap *bm, ASS_Vector pos)
+{
+    pos.x += bm->left;
+    pos.y += bm->top;
+    rectangle_update(rect, pos.x, pos.y, pos.x + bm->w, pos.y + bm->h);
+}
+
+// A longer event can move or change its clip. Then it is faster to keep the whole
+// text in the cache than to leave out glyphs.
+#define DROP_MAX_DURATION 200
+
+/**
+ * \brief Find the events that only differ in clip and color from one before them
+ * A gradient has many of them. They share the whole blurred text, which is
+ * faster than to blur a part of it for each.
+ */
+static void mark_repeated_text(EventImages *events, int last)
+{
+    uint32_t hash = 1;
+    for (const char *p = events[last].event->Text; p && *p; p++) {
+        // colors are between two &
+        const char *end = *p == '&' ? strchr(p + 1, '&') :
+            *p == '\\' && !strncmp(p, "\\clip(", 6) ? strchr(p, ')') : NULL;
+        if (end)
+            p = end;
+        hash = hash * 33 + (unsigned char) *p;
+    }
+    events[last].text_hash = hash;
+    for (int i = FFMAX(last - 8, 0); i < last; i++)
+        if (events[i].text_hash == hash)
+            events[i].repeated_text = events[last].repeated_text = true;
+}
+
+/**
+ * \brief Leave out the glyphs that are completely outside of the visible box
+ */
+static void drop_hidden_glyphs(CompositeHashKey *key, const ASS_Rect *box)
+{
+    FilterDesc *filter = &key->filter;
+    double r2 = FFMAX(restore_blur(filter->blur_x), restore_blur(filter->blur_y));
+    // A larger blur depends on more bits of the corner, an opaque box has 2 corners
+    if (r2 > 136 || filter->flags & FILTER_BORDER_STYLE_3)
+        return;
+
+    // The blur filter reaches less than this, also when it is downscaled
+    int margin = 8.2 * sqrt(r2) + 12 + filter->be +
+        FFMAX(abs(filter->shadow.x), abs(filter->shadow.y)) / 64;
+    bool border = filter->flags & FILTER_NONZERO_BORDER;
+    ASS_Rect all;
+    rectangle_reset(&all);
+    size_t count = 0;
+    for (size_t i = 0; i < key->bitmap_count; i++) {
+        const BitmapRef *ref = &key->bitmaps[i];
+        const Bitmap *bm = border ? ref->bm_o : ref->bm;
+        ASS_Rect rect;
+        rectangle_reset(&rect);
+        if (bm) {
+            rectangle_combine(&rect, bm, border ? ref->pos_o : ref->pos);
+            rectangle_update(&all, rect.x_min, rect.y_min, rect.x_max, rect.y_max);
+        }
+        if (!bm || (rect.x_max > box->x_min - margin && rect.x_min < box->x_max + margin &&
+                    rect.y_max > box->y_min - margin && rect.y_min < box->y_max + margin))
+            key->bitmaps[count++] = *ref;
+    }
+    // Dither and downscaling start at the corner of the whole text, keep it modulo 4
+    if (count < key->bitmap_count && r2 > 0)
+        filter->corner = (ASS_Vector) { 4 + (all.x_min & 3), 4 + (all.y_min & 3) };
+    key->bitmap_count = count;
+}
+
 // Convert glyphs to bitmaps, combine them, apply blur, generate shadows.
-static void render_and_combine_glyphs(RenderContext *state,
+static void render_and_combine_glyphs(RenderContext *state, bool repeated_text,
                                       double device_x, double device_y)
 {
     ASS_Renderer *render_priv = state->renderer;
@@ -2636,6 +2712,7 @@ static void render_and_combine_glyphs(RenderContext *state,
                     filter->shadow.y = (y + (shadow_mask_y >> 1)) & ~shadow_mask_y;
                 } else
                     filter->shadow.x = filter->shadow.y = 0;
+                filter->corner = (ASS_Vector) {0};
 
                 current_info->x = current_info->y = INT_MAX;
                 current_info->bm = current_info->bm_o = current_info->bm_s = NULL;
@@ -2677,6 +2754,17 @@ static void render_and_combine_glyphs(RenderContext *state,
         }
     }
 
+    bool drop = state->event->Duration < DROP_MAX_DURATION && !repeated_text && !state->clip_mode;
+    ASS_Rect box = { state->clip_x0, state->clip_y0, state->clip_x1, state->clip_y1 };
+    ASS_Vector pos;
+    const Bitmap *clip = drop && !state->clip_drawing_mode ? get_vector_clip(state, &pos) : NULL;
+    if (clip) {
+        box.x_min = FFMAX(box.x_min, pos.x + clip->left);
+        box.y_min = FFMAX(box.y_min, pos.y + clip->top);
+        box.x_max = FFMIN(box.x_max, pos.x + clip->left + clip->w);
+        box.y_max = FFMIN(box.y_max, pos.y + clip->top  + clip->h);
+    }
+
     for (int i = 0; i < nb_bitmaps; i++) {
         CombinedBitmapInfo *info = &combined_info[i];
         if (!info->bitmap_count)
@@ -2696,6 +2784,11 @@ static void render_and_combine_glyphs(RenderContext *state,
             key.bitmaps[j].pos_o.x -= info->x;
             key.bitmaps[j].pos_o.y -= info->y;
         }
+        if (drop)
+            drop_hidden_glyphs(&key, &(ASS_Rect) { box.x_min - info->x, box.y_min - info->y,
+                                                   box.x_max - info->x, box.y_max - info->y });
+        if (!key.bitmap_count)
+            continue;
 
         CompositeHashValue *val = ass_cache_get(render_priv->cache.composite_cache, state->cache_client, &key, state);
         if (!val)
@@ -2712,13 +2805,6 @@ static void render_and_combine_glyphs(RenderContext *state,
     }
 
     text_info->n_bitmaps = nb_bitmaps;
-}
-
-static inline void rectangle_combine(ASS_Rect *rect, const Bitmap *bm, ASS_Vector pos)
-{
-    pos.x += bm->left;
-    pos.y += bm->top;
-    rectangle_update(rect, pos.x, pos.y, pos.x + bm->w, pos.y + bm->h);
 }
 
 /*
@@ -2776,6 +2862,14 @@ static void combine_bitmaps(RenderContext *state, const CompositeHashKey *k,
         pieces[count++] = (BitmapPiece) { src, pos.x + src->left, pos.y + src->top };
     }
 
+    if (k->filter.corner.x) {
+        rect.x_min -= (rect.x_min - k->filter.corner.x) & 3;
+        rect.y_min -= (rect.y_min - k->filter.corner.y) & 3;
+    }
+    if (!count) {
+        free(pieces);
+        return;
+    }
     int be = k->filter.be, bord = ass_be_padding(be);
     double r2x = blur ? restore_blur(k->filter.blur_x) : 0;
     double r2y = blur ? restore_blur(k->filter.blur_y) : 0;
@@ -3107,7 +3201,7 @@ ass_render_event(RenderContext *state, EventImages *event_images)
 
     calculate_rotation_params(state, &bbox, device_x, device_y);
 
-    render_and_combine_glyphs(state, device_x, device_y);
+    render_and_combine_glyphs(state, event_images->repeated_text, device_x, device_y);
 
     // VSFilter does *not* shift lines with a border > margin to be within the
     // frame, so negative values for top and left may occur
@@ -3642,6 +3736,8 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
             priv->eimg[cnt++] = (EventImages){
                 .event = event,
             };
+            if (event->Duration < DROP_MAX_DURATION)
+                mark_repeated_text(priv->eimg, cnt - 1);
         }
     }
 

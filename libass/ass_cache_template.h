@@ -142,6 +142,7 @@ START(filter, filter_desc)
     GENERIC(int, blur_x)
     GENERIC(int, blur_y)
     VECTOR(shadow)
+    VECTOR(corner)  // see drop_hidden_glyphs()
 END(FilterDesc)
 
 // describes glyph bitmap reference

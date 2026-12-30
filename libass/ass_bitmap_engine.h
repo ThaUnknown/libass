@@ -113,6 +113,34 @@ unsigned ass_get_cpu_flags(unsigned mask);
 
 BitmapEngine ass_bitmap_engine_init(unsigned mask);
 
+// the first row from which a chunk of pixels and its taps all have this value
+typedef struct {
+    int since, value;
+} FlatChunk;
+
+// Without SIMD, one 64-bit multiply filters two pixels of 32 bits
+#if defined(__wasm_simd128__)
+typedef int16_t BlurPixel;
+#else
+typedef uint32_t BlurPixel;
+#endif
+
+typedef struct {
+    int nx, ny;     // taps per side
+    const int16_t *param_x, *param_y;
+    size_t width, stride;   // width is a multiple of 16, stride of BLUR_CHUNK
+    int y;
+    FlatChunk *flat;
+    uint8_t *used;  // all output rows combined
+    BlurPixel *line, *result, *taps[17], *rows[34];
+} BlurRows;
+
+#define BLUR_CHUNK 64
+
+#define ASS_BLUR_ROWS_TMP(stride, ny)  ((2 * (ny) + 3) * (stride) + 16)
+void ass_blur_next_row(BlurRows *blur, uint8_t *restrict dst,
+                       const uint8_t *restrict src);
+
 /*
  * ENGINE_CALL(engine, func, args...) calls engine->func(args...).
  * There is no runtime CPU dispatch on wasm, but a call through the engine
@@ -136,28 +164,6 @@ Convert8to16Func      ass_stripe_unpack16_wasm;
 Convert16to8Func      ass_stripe_pack16_wasm;
 FilterFunc            ass_shrink_horz16_wasm, ass_shrink_vert16_wasm;
 FilterFunc            ass_expand_horz16_wasm, ass_expand_vert16_wasm;
-
-// the first row from which a chunk of pixels and its taps all have this value
-typedef struct {
-    int since, value;
-} FlatChunk;
-
-typedef struct {
-    int nx, ny;     // taps per side
-    const int16_t *param_x, *param_y;
-    size_t width, stride;   // width is a multiple of 16, stride of BLUR_CHUNK
-    int y;
-    FlatChunk *flat;
-    uint8_t *used;  // all output rows combined
-    int16_t *line, *result, *taps[17], *rows[34];
-} BlurRows;
-
-#define BLUR_CHUNK 64
-
-#define ASS_BLUR_ROWS_TMP(stride, ny)  ((2 * (ny) + 3) * (stride) + 16)
-void ass_blur_rows_init(BlurRows *blur, size_t stride, int16_t *tmp);
-void ass_blur_next_row(BlurRows *blur, uint8_t *restrict dst,
-                       const uint8_t *restrict src);
 
 #define ENGINE_WASM_fill_solid      ass_fill_solid_tile32_wasm
 #define ENGINE_WASM_fill_halfplane  ass_fill_halfplane_tile32_wasm

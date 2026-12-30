@@ -41,9 +41,14 @@ void ass_add_bitmaps_c(uint8_t *restrict dst, ptrdiff_t dst_stride,
 
     uint8_t *end = dst + dst_stride * height;
     while (dst < end) {
-        for (size_t x = 0; x < width; x++) {
-            unsigned out = dst[x] + src[x];
-            dst[x] = FFMIN(out, 255);
+        for (size_t start = 0; start < width; start += 8) {
+            // most of a glyph is empty
+            uint64_t pixels;
+            memcpy(&pixels, src + start, 8);
+            for (size_t x = start; pixels && x < FFMIN(start + 8, width); x++) {
+                unsigned out = dst[x] + src[x];
+                dst[x] = FFMIN(out, 255);
+            }
         }
         dst += dst_stride;
         src += src_stride;

@@ -19,7 +19,9 @@
 #include "config.h"
 #include "ass_compat.h"
 #include "ass_utils.h"
+#include "ass_bitmap_engine.h"
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <memory.h>
@@ -73,3 +75,96 @@ static inline void expand_func(int16_t *rp, int16_t *rn,
 #include "blur_template.h"
 #undef ALIGNMENT
 #undef SUFFIX
+
+#if defined(__wasm__) && !defined(__wasm_simd128__)
+// See the SIMD version of these functions in ass_bitmap_engine.c
+static inline uint64_t load_pair(const BlurPixel *pixels)
+{
+    uint64_t pair;
+    memcpy(&pair, pixels, sizeof(pair));
+    return pair;
+}
+
+static inline __attribute__((always_inline))
+void blur_chunk_n(BlurPixel *restrict dst, BlurPixel *const *taps, size_t x, size_t end,
+                  const int16_t *param, const int n, const bool horz)
+{
+#define TAP(i) load_pair((horz ? taps[0] + (i) : taps[i]) + x)
+    uint32_t weight = 0x10000;
+    for (int i = 0; i < n; i++)
+        weight -= 2 * param[i];
+    for (; x < end; x += 2) {
+        // a sum is less than 32 bits, so the two pixels do not mix
+        uint64_t sum = UINT64_C(0x800000008000) + TAP(n) * weight;
+        for (int i = 1; i <= n; i++)
+            sum += (TAP(n - i) + TAP(n + i)) * param[i - 1];
+        sum = sum >> 16 & UINT64_C(0xFFFF0000FFFF);
+        memcpy(dst + x, &sum, sizeof(sum));
+    }
+#undef TAP
+}
+
+static inline __attribute__((always_inline))
+void blur_chunk(BlurPixel *restrict dst, BlurPixel *const *taps, size_t x, size_t end,
+                const int16_t *param, int n, const bool horz)
+{
+    switch (n) {
+    case 2:  blur_chunk_n(dst, taps, x, end, param, 2, horz); break;
+    case 4:  blur_chunk_n(dst, taps, x, end, param, 4, horz); break;
+    case 5:  blur_chunk_n(dst, taps, x, end, param, 5, horz); break;
+    case 6:  blur_chunk_n(dst, taps, x, end, param, 6, horz); break;
+    case 7:  blur_chunk_n(dst, taps, x, end, param, 7, horz); break;
+    default: blur_chunk_n(dst, taps, x, end, param, 8, horz); break;
+    }
+}
+
+static inline int16_t unpack(uint8_t pixel)
+{
+    return (((pixel << 7) | (pixel >> 1)) + 1) >> 1;
+}
+
+void ass_blur_next_row(BlurRows *blur, uint8_t *restrict dst, const uint8_t *restrict src)
+{
+    const uint64_t dither = blur->y & 1 ? UINT64_C(24) << 32 | 56 : UINT64_C(40) << 32 | 8;
+    BlurPixel **rows = blur->rows + blur->y % (2 * blur->ny + 1);
+    BlurPixel *row = rows[2 * blur->ny], *result = blur->result;
+
+    for (size_t start = 0; start < blur->stride; start += BLUR_CHUNK) {
+        size_t end = FFMIN(start + BLUR_CHUNK, blur->width);
+        FlatChunk *flat = &blur->flat[start / BLUR_CHUNK];
+        uint8_t value = src ? src[start] : 0;
+        uint64_t diff = 0, pixels;
+        for (int i = -16; src && i < BLUR_CHUNK; i += 8) {
+            memcpy(&pixels, src + start + i, 8);
+            diff |= pixels ^ value * UINT64_C(0x0101010101010101);
+        }
+        if (diff) {
+            flat->since = blur->y + 1;
+            for (int i = -16; i < BLUR_CHUNK; i++)
+                blur->line[start + i] = unpack(src[start + i]);
+            blur_chunk(row, blur->taps, start, end, blur->param_x, blur->nx, true);
+        } else {
+            if (flat->value != value)
+                *flat = (FlatChunk) { blur->y, value };
+            for (int i = 0; blur->y - flat->since <= 2 * blur->ny && i < BLUR_CHUNK; i++)
+                row[start + i] = unpack(value);
+        }
+
+        if (blur->y - flat->since >= 2 * blur->ny) {
+            if (value) {
+                memset(dst + start, value, BLUR_CHUNK);
+                memset(blur->used + start, value, BLUR_CHUNK);
+            }
+            continue;
+        }
+        blur_chunk(result, rows, start, end, blur->param_y, blur->ny, false);
+        for (size_t x = start; x < end; x += 2) {
+            uint64_t pair = load_pair(result + x);
+            pair = (pair - (pair >> 8 & UINT64_C(0xFF000000FF)) + dither) >> 6;
+            blur->used[x]     |= dst[x]     = pair;
+            blur->used[x + 1] |= dst[x + 1] = pair >> 32;
+        }
+    }
+    blur->y++;
+}
+#endif

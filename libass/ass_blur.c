@@ -165,6 +165,29 @@ static void find_best_method(BlurMethod *blur, double r2)
         blur->coeff[i] = (int) (0x10000 * mu[i] + 0.5);
 }
 
+#if defined(__wasm__)
+/*
+ * Gaussian blur without downscaling, one row per call. Keeps only the
+ * 2 * ny + 1 rows of the vertical filter, which fit in the CPU cache. The
+ * output has nx and ny more pixels on each side.
+ */
+static void blur_rows_init(BlurRows *blur, size_t stride, BlurPixel *tmp)
+{
+    memset(tmp, 0, sizeof(*tmp) * ASS_BLUR_ROWS_TMP(stride, blur->ny));
+    blur->stride = stride;
+    blur->y = 0;
+    blur->result = tmp;
+    blur->line = tmp + stride + 16;
+    for (size_t i = 0; i * BLUR_CHUNK < stride; i++)
+        blur->flat[i] = (FlatChunk) { .since = -2 * blur->ny };
+    for (int i = 0; i <= 2 * blur->nx; i++)
+        blur->taps[i] = blur->line - 2 * blur->nx + i;
+    int n_rows = 2 * blur->ny + 1;
+    for (int i = 0; i < 2 * n_rows; i++)
+        blur->rows[i] = blur->line + (i % n_rows + 1) * stride;
+}
+#endif
+
 enum { SRC_ROWS = 16 };     // a loop over all pieces is slow, so combine more than one row
 
 /**
@@ -176,10 +199,10 @@ enum { SRC_ROWS = 16 };     // a loop over all pieces is slow, so combine more t
 bool ass_blur_pieces(const BitmapEngine *engine, Bitmap *bm, const BitmapPiece *pieces,
                      size_t count, double r2x, double r2y, bool split, ASS_ScratchBuffer *scratch)
 {
-#if defined(__wasm_simd128__)
+#if defined(__wasm__)
     // a larger blur needs downscaling, a larger area fails in ass_alloc_bitmap()
     if (r2x > 6.8 || r2y > 6.8 || (int64_t) bm->w * bm->h > INT_MAX ||
-            engine->stripe_pack != ass_stripe_pack16_wasm)
+            engine->align_order != 4)
         return false;
 
     BlurMethod x, y;
@@ -199,7 +222,7 @@ bool ass_blur_pieces(const BitmapEngine *engine, Bitmap *bm, const BitmapPiece *
     size_t stride = ass_align(BLUR_CHUNK, w), rows = split ? ass_split_height(w, h) : 0;
     size_t src_stride = stride + 16;
     uint8_t *src = ass_scratch_alloc(scratch, SRC_ROWS * src_stride + (rows + 2) * stride +
-                                              2 * ASS_BLUR_ROWS_TMP(stride, blur.ny));
+                                              sizeof(BlurPixel) * ASS_BLUR_ROWS_TMP(stride, blur.ny));
     Bitmap out = { bm->left - blur.nx, bm->top - blur.ny, w, h };
     if (!src || (!split && !ass_alloc_bitmap(engine, &out, w, h, true)))
         return false;
@@ -208,7 +231,7 @@ bool ass_blur_pieces(const BitmapEngine *engine, Bitmap *bm, const BitmapPiece *
     blur.used = (uint8_t *) blur.flat + stride;
     uint8_t *band = blur.used + stride;
     memset(blur.used, 0, (rows + 1) * stride);
-    ass_blur_rows_init(&blur, stride, (int16_t *) (band + rows * stride));
+    blur_rows_init(&blur, stride, (BlurPixel *) (band + rows * stride));
 
     for (int32_t row = 0; row < h; row++) {
         if (row % SRC_ROWS == 0) {

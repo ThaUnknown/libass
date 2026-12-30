@@ -338,27 +338,6 @@ void blur_chunk(int16_t *restrict dst, int16_t *const *taps, size_t x, size_t en
     }
 }
 
-/*
- * Gaussian blur without downscaling, one row per call. Keeps only the
- * 2 * ny + 1 rows of the vertical filter, which fit in the CPU cache. The
- * output has nx and ny more pixels on each side.
- */
-void ass_blur_rows_init(BlurRows *blur, size_t stride, int16_t *tmp)
-{
-    memset(tmp, 0, 2 * ASS_BLUR_ROWS_TMP(stride, blur->ny));
-    blur->stride = stride;
-    blur->y = 0;
-    blur->result = tmp;
-    blur->line = tmp + stride + 16;
-    for (size_t i = 0; i * BLUR_CHUNK < stride; i++)
-        blur->flat[i] = (FlatChunk) { .since = -2 * blur->ny };
-    for (int i = 0; i <= 2 * blur->nx; i++)
-        blur->taps[i] = blur->line - 2 * blur->nx + i;
-    int n_rows = 2 * blur->ny + 1;
-    for (int i = 0; i < 2 * n_rows; i++)
-        blur->rows[i] = blur->line + (i % n_rows + 1) * stride;
-}
-
 // dst must be zero. src is NULL after the last source row. It has 16 zeros before
 // the first pixel, and zeros up to stride, which is a multiple of BLUR_CHUNK.
 void ass_blur_next_row(BlurRows *blur, uint8_t *restrict dst, const uint8_t *restrict src)

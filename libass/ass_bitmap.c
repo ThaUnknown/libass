@@ -163,6 +163,18 @@ void ass_add_bitmap(const BitmapEngine *engine, uint8_t *rows, ptrdiff_t stride,
                     bm->buffer + top * bm->stride, bm->stride, bm->w, h);
 }
 
+// Make the part above higher if the last one continues it. A solid shape would
+// be drawn in many parts otherwise, once for each clip.
+static void merge_last_part(Bitmap *bm)
+{
+    Bitmap *last = bm->parts + bm->n_parts - 1;
+    if (bm->n_parts > 1 && last[-1].left == last->left && last[-1].w == last->w &&
+            last[-1].top + last[-1].h == last->top) {
+        last[-1].h += last->h;
+        bm->n_parts--;
+    }
+}
+
 /**
  * \brief Add the parts of some rows that are not empty to a bitmap
  * Most of a rotated line or a large outline is empty. Without these areas there
@@ -199,6 +211,8 @@ bool ass_split_rows(const BitmapEngine *engine, Bitmap *bm, uint8_t *rows, ptrdi
         }
         bm->parts[bm->n_parts++] = part;
     }
+    if (bm->buffer)
+        merge_last_part(bm);
     return true;
 }
 
@@ -258,7 +272,7 @@ static bool split_tiles(const BitmapEngine *engine, Bitmap *bm, const uint8_t *e
     // One part must exist, a bitmap without parts has pixels everywhere
     bm->parts[bm->n_parts++] = (Bitmap) { 0, 0, 0, FFMIN(2 * size, bm->h), bm->stride, bm->buffer };
     // Two rows of tiles have the same parts, because each part has a fixed cost
-    for (int32_t y = 0; y < bm->h; y += 2 * size, empty += 2 * columns)
+    for (int32_t y = 0; y < bm->h; y += 2 * size, empty += 2 * columns) {
         for (int32_t x = 0; x < bm->w; x += size) {
             uint8_t *tile = bm->buffer + y * bm->stride + x;
             bool empty0 = empty[x / size], empty1 = y + size >= bm->h || empty[x / size + columns];
@@ -277,6 +291,8 @@ static bool split_tiles(const BitmapEngine *engine, Bitmap *bm, const uint8_t *e
                     x, y, x_max - x, FFMIN(2 * size, bm->h - y), bm->stride, tile
                 };
         }
+        merge_last_part(bm);
+    }
     return true;
 }
 
@@ -321,7 +337,7 @@ bool ass_outline_to_bitmap(RenderContext *state, Bitmap *bm,
     bm->left = x_min;
     bm->top  = y_min;
 
-    size_t tiles = (size_t) tile_w * tile_h >> 2 * render_priv->engine.tile_order;
+    size_t tiles = (size_t) bm->stride * tile_h >> 2 * render_priv->engine.tile_order;
     rst->bitmap = bm->buffer;
     rst->empty = ass_split_height(w, h) != h ?
         ass_scratch_alloc(&state->scratch_buffer, tiles) : NULL;

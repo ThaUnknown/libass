@@ -2918,25 +2918,28 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
     if (!(flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW))
         ass_fix_outline(&render_priv->engine, &v->bm, &v->bm_o);
 
+    // Without subpixel shift the shadow has the same pixels as its source
+    Bitmap *shadow_source = NULL;
     if (flags & FILTER_NONZERO_SHADOW) {
+        bool shift = (k->filter.shadow.x | k->filter.shadow.y) & SUBPIXEL_MASK;
         if (flags & FILTER_NONZERO_BORDER) {
-            ass_copy_bitmap(&render_priv->engine, &v->bm_s, &v->bm_o);
-            if ((flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW))
+            bool fix = (flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW);
+            // the last ass_fix_outline() below changes only the border
+            bool fix_border = (flags & FILTER_FILL_IN_SHADOW) && !(flags & FILTER_FILL_IN_BORDER);
+            if (!shift && !fix && !fix_border)
+                shadow_source = &v->bm_o;
+            else
+                ass_copy_bitmap(&render_priv->engine, &v->bm_s, &v->bm_o);
+            if (fix)
                 ass_fix_outline(&render_priv->engine, &v->bm, &v->bm_s);
         } else if (flags & FILTER_BORDER_STYLE_3) {
             v->bm_s = v->bm_o;
             memset(&v->bm_o, 0, sizeof(v->bm_o));
+        } else if (!shift) {
+            shadow_source = &v->bm;
         } else {
             ass_copy_bitmap(&render_priv->engine, &v->bm_s, &v->bm);
         }
-
-        // Works right even for negative offsets
-        // '>>' rounds toward negative infinity, '&' returns correct remainder
-        v->bm_s.left += k->filter.shadow.x >> 6;
-        v->bm_s.top  += k->filter.shadow.y >> 6;
-        ass_shift_bitmap(&render_priv->engine, &v->bm_s,
-                         k->filter.shadow.x & SUBPIXEL_MASK,
-                         k->filter.shadow.y & SUBPIXEL_MASK);
     }
 
     if ((flags & FILTER_FILL_IN_SHADOW) && !(flags & FILTER_FILL_IN_BORDER))
@@ -2944,11 +2947,27 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
 
     ass_split_bitmap(&render_priv->engine, &v->bm,   &state->scratch_buffer);
     ass_split_bitmap(&render_priv->engine, &v->bm_o, &state->scratch_buffer);
-    ass_split_bitmap(&render_priv->engine, &v->bm_s, &state->scratch_buffer);
+
+    if (shadow_source) {
+        v->bm_s = *shadow_source;
+        v->bm_s.shared = true;
+    }
+    if (flags & FILTER_NONZERO_SHADOW) {
+        // Works right even for negative offsets
+        // '>>' rounds toward negative infinity, '&' returns correct remainder
+        v->bm_s.left += k->filter.shadow.x >> 6;
+        v->bm_s.top  += k->filter.shadow.y >> 6;
+        if (!shadow_source) {
+            ass_shift_bitmap(&render_priv->engine, &v->bm_s,
+                             k->filter.shadow.x & SUBPIXEL_MASK,
+                             k->filter.shadow.y & SUBPIXEL_MASK);
+            ass_split_bitmap(&render_priv->engine, &v->bm_s, &state->scratch_buffer);
+        }
+    }
 
     return sizeof(CompositeHashKey) + sizeof(CompositeHashValue) +
         k->bitmap_count * sizeof(BitmapRef) +
-        bitmap_size(&v->bm) + bitmap_size(&v->bm_o) + bitmap_size(&v->bm_s);
+        bitmap_size(&v->bm) + bitmap_size(&v->bm_o) + (shadow_source ? 0 : bitmap_size(&v->bm_s));
 }
 
 static void add_background(RenderContext *state, EventImages *event_images)

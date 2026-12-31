@@ -8,6 +8,7 @@
         ASS_StringView member;
 #define VECTOR(member) \
         ASS_Vector member;
+#define UNHASHED_VECTOR(member) VECTOR(member)
 #define END(typedefnamename) \
     } typedefnamename;
 
@@ -25,6 +26,7 @@
             ass_string_equal(a->member, b->member) &&
 #define VECTOR(member) \
             a->member.x == b->member.x && a->member.y == b->member.y &&
+#define UNHASHED_VECTOR(member) VECTOR(member)
 #define END(typedefname) \
             true; \
     }
@@ -43,6 +45,7 @@
 #define STRING(member) \
         hval = ass_hash_buf(p->member.str, p->member.len, hval);
 #define VECTOR(member) GENERIC(, member.x); GENERIC(, member.y);
+#define UNHASHED_VECTOR(member)
 #define END(typedefname) \
         return used ? ass_hash_buf(packed, (used + 7) & ~(size_t) 7, hval) : hval; \
     }
@@ -69,6 +72,9 @@ START(bitmap, bitmap_hash_key)
     VECTOR(matrix_x)
     VECTOR(matrix_y)
     VECTOR(matrix_z)
+    // see get_bitmap(), almost always zero, so the hash does not need it
+    UNHASHED_VECTOR(window_min)
+    UNHASHED_VECTOR(window_max)
 END(BitmapHashKey)
 
 // font is refed when inserted and unrefed when dropped
@@ -157,5 +163,6 @@ END(BitmapRef)
 #undef START
 #undef GENERIC
 #undef STRING
+#undef UNHASHED_VECTOR
 #undef VECTOR
 #undef END

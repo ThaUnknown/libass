@@ -116,6 +116,7 @@ bool ass_alloc_bitmap(const BitmapEngine *engine, Bitmap *bm,
     bm->parts = NULL;
     bm->n_parts = 0;
     bm->shared = false;
+    bm->too_large = false;
     return true;
 }
 
@@ -296,9 +297,15 @@ static bool split_tiles(const BitmapEngine *engine, Bitmap *bm, const uint8_t *e
     return true;
 }
 
-// The pixels of a large sparse bitmap are only in its parts
+/**
+ * \brief Rasterize outlines
+ * The pixels of a large sparse bitmap are only in its parts.
+ * \param window the part of a very large bitmap to render, or NULL. Without
+ * pixels in the window the bitmap has no width, but it still has a position.
+ */
 bool ass_outline_to_bitmap(RenderContext *state, Bitmap *bm,
-                           ASS_Outline *outline1, ASS_Outline *outline2)
+                           ASS_Outline *outline1, ASS_Outline *outline2,
+                           const ASS_Rect *window)
 {
     ASS_Renderer *render_priv = state->renderer;
     RasterizerData *rst = &state->rasterizer;
@@ -318,10 +325,26 @@ bool ass_outline_to_bitmap(RenderContext *state, Bitmap *bm,
     int32_t y_min = (rst->bbox.y_min -   1) >> 6;
     int32_t x_max = (rst->bbox.x_max + 127) >> 6;
     int32_t y_max = (rst->bbox.y_max + 127) >> 6;
+    int mask = (1 << render_priv->engine.tile_order) - 1;
+    bm->full_left = x_min;
+    bm->full_top  = y_min;
+    if (window) {
+        // Leave out whole tiles, so the other ones have the same pixels
+        x_min += FFMAX(window->x_min - x_min, 0) & ~mask;
+        y_min += FFMAX(window->y_min - y_min, 0) & ~mask;
+        x_max = FFMIN(x_max, window->x_max);
+        y_max = FFMIN(y_max, window->y_max);
+        if (x_min >= x_max || y_min >= y_max) {
+            bm->left = x_min;
+            bm->top  = y_min;
+            return ass_alloc_bitmap(&render_priv->engine, bm, 0, 0, false);
+        }
+    } else if ((int64_t) (x_max - x_min) * (y_max - y_min) > ass_max_bitmap_area(render_priv)) {
+        *bm = (Bitmap) { .too_large = true };
+        return true;
+    }
     int32_t w = x_max - x_min;
     int32_t h = y_max - y_min;
-
-    int mask = (1 << render_priv->engine.tile_order) - 1;
 
     // XXX: is that possible to trigger at all?
     if (w < 0 || h < 0 || w > INT_MAX - mask || h > INT_MAX - mask) {

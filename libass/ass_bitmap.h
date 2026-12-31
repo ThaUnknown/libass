@@ -38,6 +38,8 @@ typedef struct bitmap {
     struct bitmap *parts;
     size_t n_parts;
     bool shared;          // another bitmap owns the memory
+    bool too_large;       // it is empty, because it needs a window
+    int32_t full_left, full_top;    // left and top without the window
 } Bitmap;
 
 // A bitmap at a position in a larger one
@@ -60,7 +62,8 @@ void ass_split_bitmap(const BitmapEngine *engine, Bitmap *bm, ASS_ScratchBuffer 
 struct render_context;
 
 bool ass_outline_to_bitmap(struct render_context *state, Bitmap *bm,
-                           ASS_Outline *outline1, ASS_Outline *outline2);
+                           ASS_Outline *outline1, ASS_Outline *outline2,
+                           const ASS_Rect *window);
 
 void ass_synth_blur(const BitmapEngine *engine, Bitmap *bm,
                     int be, double blur_r2x, double blur_r2y, ASS_ScratchBuffer *scratch);

@@ -790,6 +790,36 @@ static size_t bitmap_size(const Bitmap *bm)
     return size;
 }
 
+static int filter_margin(const FilterDesc *filter);
+
+/**
+ * \brief Get a bitmap from the cache, or render it
+ * Text that turns towards the camera can be hundreds of times larger than the
+ * frame. Such a bitmap only has the part that is in the frame. The clip has no
+ * effect on it, because a gradient has the same text with many clips.
+ * \param filter moves or spreads the pixels after this step
+ */
+static Bitmap *get_bitmap(RenderContext *state, BitmapHashKey *key, ASS_Vector pos,
+                          const FilterDesc *filter)
+{
+    ASS_Renderer *render_priv = state->renderer;
+    Cache *cache = render_priv->cache.bitmap_cache;
+
+    key->window_min = key->window_max = (ASS_Vector) {0};
+    Bitmap *bm = ass_cache_get(cache, state->cache_client, key, state);
+    if (!bm || !bm->too_large)
+        return bm;
+
+    // Text that moves uses the same part for a while
+    const int32_t grid = 128;
+    int margin = filter_margin(filter);
+    key->window_min.x = (-margin - pos.x) & ~(grid - 1);
+    key->window_min.y = (-margin - pos.y) & ~(grid - 1);
+    key->window_max.x = (render_priv->width  + margin - pos.x) | (grid - 1);
+    key->window_max.y = (render_priv->height + margin - pos.y) | (grid - 1);
+    return ass_cache_get(cache, state->cache_client, key, state);
+}
+
 static const Bitmap *get_vector_clip(RenderContext *state, ASS_Vector *pos)
 {
     if (!state->clip_drawing_text.str)
@@ -817,7 +847,7 @@ static const Bitmap *get_vector_clip(RenderContext *state, ASS_Vector *pos)
             !quantize_transform(m, pos, NULL, true, &key))
         return NULL;
 
-    return ass_cache_get(render_priv->cache.bitmap_cache, state->cache_client, &key, state);
+    return get_bitmap(state, &key, *pos, &(FilterDesc) {0});
 }
 
 /**
@@ -1506,7 +1536,7 @@ static void
 get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
                  int32_t *leftmost_x,
                  ASS_Vector *pos, ASS_Vector *pos_o,
-                 ASS_DVector *offset, bool first, int flags)
+                 ASS_DVector *offset, bool first, int flags, const FilterDesc *filter)
 {
     ASS_Renderer *render_priv = state->renderer;
 
@@ -1531,7 +1561,7 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
     if (!quantize_transform(m, pos, offset, first, &key))
         return;
 
-    info->bm = ass_cache_get(render_priv->cache.bitmap_cache, state->cache_client, &key, state);
+    info->bm = get_bitmap(state, &key, *pos, filter);
     if (!info->bm || !info->bm->buffer)
         info->bm = NULL;
 
@@ -1655,7 +1685,7 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
             !quantize_transform(m, pos_o, offset, false, &key))
         return;
 
-    info->bm_o = ass_cache_get(render_priv->cache.bitmap_cache, state->cache_client, &key, state);
+    info->bm_o = get_bitmap(state, &key, *pos_o, filter);
     if (!info->bm_o || !info->bm_o->buffer) {
         info->bm_o = NULL;
         *pos_o = *pos;
@@ -1686,7 +1716,8 @@ size_t ass_bitmap_construct(void *key, void *value, void *priv)
         ass_outline_transform_2d(&outline[1], &k->outline->outline[1], m);
     }
 
-    if (!ass_outline_to_bitmap(state, bm, &outline[0], &outline[1]))
+    ASS_Rect window = { k->window_min.x, k->window_min.y, k->window_max.x, k->window_max.y };
+    if (!ass_outline_to_bitmap(state, bm, &outline[0], &outline[1], window.x_max ? &window : NULL))
         memset(bm, 0, sizeof(*bm));
     ass_outline_free(&outline[0]);
     ass_outline_free(&outline[1]);
@@ -2595,10 +2626,19 @@ static void mark_repeated_text(EventImages *events, int last)
             events[i].repeated_text = events[last].repeated_text = true;
 }
 
+// The blur filter reaches less than this, also when it is downscaled
+static int filter_margin(const FilterDesc *filter)
+{
+    double r2 = FFMAX(restore_blur(filter->blur_x), restore_blur(filter->blur_y));
+    return 8.2 * sqrt(r2) + 12 + filter->be +
+        FFMAX(abs(filter->shadow.x), abs(filter->shadow.y)) / 64;
+}
+
 /**
  * \brief Leave out the glyphs that are completely outside of the visible box
+ * \param min_area do nothing if the text is not larger
  */
-static void drop_hidden_glyphs(CompositeHashKey *key, const ASS_Rect *box)
+static void drop_hidden_glyphs(CompositeHashKey *key, const ASS_Rect *box, int64_t min_area)
 {
     FilterDesc *filter = &key->filter;
     double r2 = FFMAX(restore_blur(filter->blur_x), restore_blur(filter->blur_y));
@@ -2606,22 +2646,30 @@ static void drop_hidden_glyphs(CompositeHashKey *key, const ASS_Rect *box)
     if (r2 > 136 || filter->flags & FILTER_BORDER_STYLE_3)
         return;
 
-    // The blur filter reaches less than this, also when it is downscaled
-    int margin = 8.2 * sqrt(r2) + 12 + filter->be +
-        FFMAX(abs(filter->shadow.x), abs(filter->shadow.y)) / 64;
     bool border = filter->flags & FILTER_NONZERO_BORDER;
     ASS_Rect all;
     rectangle_reset(&all);
+    for (size_t i = 0; i < key->bitmap_count; i++) {
+        const BitmapRef *ref = &key->bitmaps[i];
+        const Bitmap *bm = border ? ref->bm_o : ref->bm;
+        ASS_Vector pos = border ? ref->pos_o : ref->pos;
+        if (bm)
+            rectangle_update(&all, pos.x + bm->full_left, pos.y + bm->full_top,
+                             pos.x + bm->left + bm->w, pos.y + bm->top + bm->h);
+    }
+    if (all.x_min >= all.x_max || all.y_min >= all.y_max ||
+            (int64_t) (all.x_max - all.x_min) * (all.y_max - all.y_min) <= min_area)
+        return;
+
+    int margin = filter_margin(filter);
     size_t count = 0;
     for (size_t i = 0; i < key->bitmap_count; i++) {
         const BitmapRef *ref = &key->bitmaps[i];
         const Bitmap *bm = border ? ref->bm_o : ref->bm;
         ASS_Rect rect;
         rectangle_reset(&rect);
-        if (bm) {
+        if (bm)
             rectangle_combine(&rect, bm, border ? ref->pos_o : ref->pos);
-            rectangle_update(&all, rect.x_min, rect.y_min, rect.x_max, rect.y_max);
-        }
         if (!bm || (rect.x_max > box->x_min - margin && rect.x_min < box->x_max + margin &&
                     rect.y_max > box->y_min - margin && rect.y_min < box->y_max + margin))
             key->bitmaps[count++] = *ref;
@@ -2730,7 +2778,7 @@ static void render_and_combine_glyphs(RenderContext *state, bool repeated_text,
             info->pos.x = double_to_d6(device_x + d6_to_double(info->pos.x) * render_priv->par_scale_x);
             info->pos.y = double_to_d6(device_y) + (uint32_t) info->pos.y;
             get_bitmap_glyph(state, info, &current_info->leftmost_x, &pos, &pos_o,
-                             &offset, !current_info->bitmap_count, flags);
+                             &offset, !current_info->bitmap_count, flags, &current_info->filter);
 
             if (!info->bm && !info->bm_o)
                 continue;
@@ -2755,7 +2803,9 @@ static void render_and_combine_glyphs(RenderContext *state, bool repeated_text,
     }
 
     bool drop = state->event->Duration < DROP_MAX_DURATION && !repeated_text && !state->clip_mode;
-    ASS_Rect box = { state->clip_x0, state->clip_y0, state->clip_x1, state->clip_y1 };
+    ASS_Rect box = { 0, 0, render_priv->width, render_priv->height };
+    if (drop)
+        box = (ASS_Rect) { state->clip_x0, state->clip_y0, state->clip_x1, state->clip_y1 };
     ASS_Vector pos;
     const Bitmap *clip = drop && !state->clip_drawing_mode ? get_vector_clip(state, &pos) : NULL;
     if (clip) {
@@ -2784,9 +2834,9 @@ static void render_and_combine_glyphs(RenderContext *state, bool repeated_text,
             key.bitmaps[j].pos_o.x -= info->x;
             key.bitmaps[j].pos_o.y -= info->y;
         }
-        if (drop)
-            drop_hidden_glyphs(&key, &(ASS_Rect) { box.x_min - info->x, box.y_min - info->y,
-                                                   box.x_max - info->x, box.y_max - info->y });
+        drop_hidden_glyphs(&key, &(ASS_Rect) { box.x_min - info->x, box.y_min - info->y,
+                                               box.x_max - info->x, box.y_max - info->y },
+                           drop ? 0 : ass_max_bitmap_area(render_priv));
         if (!key.bitmap_count)
             continue;
 
@@ -2851,6 +2901,7 @@ static void combine_bitmaps(RenderContext *state, const CompositeHashKey *k,
 
     ASS_Rect rect;
     rectangle_reset(&rect);
+    ASS_Vector corner = { INT32_MAX, INT32_MAX };
     size_t count = 0;
     for (size_t i = 0; i < k->bitmap_count; i++) {
         const BitmapRef *ref = &k->bitmaps[i];
@@ -2858,14 +2909,14 @@ static void combine_bitmaps(RenderContext *state, const CompositeHashKey *k,
         ASS_Vector pos = border ? ref->pos_o : ref->pos;
         if (!src)
             continue;
+        corner.x = FFMIN(corner.x, pos.x + src->full_left);
+        corner.y = FFMIN(corner.y, pos.y + src->full_top);
+        if (!src->w)    // no pixels in the frame
+            continue;
         rectangle_combine(&rect, src, pos);
         pieces[count++] = (BitmapPiece) { src, pos.x + src->left, pos.y + src->top };
     }
 
-    if (k->filter.corner.x) {
-        rect.x_min -= (rect.x_min - k->filter.corner.x) & 3;
-        rect.y_min -= (rect.y_min - k->filter.corner.y) & 3;
-    }
     if (!count) {
         free(pieces);
         return;
@@ -2873,6 +2924,14 @@ static void combine_bitmaps(RenderContext *state, const CompositeHashKey *k,
     int be = k->filter.be, bord = ass_be_padding(be);
     double r2x = blur ? restore_blur(k->filter.blur_x) : 0;
     double r2y = blur ? restore_blur(k->filter.blur_y) : 0;
+    if (r2x > 0 || r2y > 0) {
+        // Dither and downscaling start at the corner of the whole text
+        if (k->filter.corner.x)
+            corner = k->filter.corner;
+        int mask = FFMAX(r2x, r2y) > 136 ? 255 : 3;     // size of the blocks - 1
+        rect.x_min -= (rect.x_min - corner.x) & mask;
+        rect.y_min -= (rect.y_min - corner.y) & mask;
+    }
     Bitmap area = {
         rect.x_min - bord, rect.y_min - bord,
         rect.x_max - rect.x_min + 2 * bord, rect.y_max - rect.y_min + 2 * bord

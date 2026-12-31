@@ -384,6 +384,12 @@ typedef struct render_priv {
     int render_id;
 } RenderPriv;
 
+// A larger bitmap only has the part of it that is in the frame
+static inline int64_t ass_max_bitmap_area(const ASS_Renderer *priv)
+{
+    return 2 * FFMAX((int64_t) priv->width * priv->height, 1024 * 1024);
+}
+
 void ass_reset_render_context(RenderContext *state, ASS_Style *style);
 void ass_frame_ref(ASS_Image *img);
 void ass_frame_unref(ASS_Image *img);

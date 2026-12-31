@@ -86,13 +86,14 @@ void *ass_scratch_alloc(ASS_ScratchBuffer *scratch, size_t size)
 {
     if (scratch->capacity < size) {
         size_t capacity = FFMAX(size, 4096);
-        // Round up to a power of two when representable.
-        if (capacity <= SIZE_MAX / 2 + 1)
+        // Round up to a power of two, but not a buffer that is freed after the frame.
+        if (capacity <= SCRATCH_BUFFER_MAX_SIZE)
             capacity = (size_t) 2 << ass_ilog2(capacity - 1);
+        ass_aligned_free(scratch->buffer);
+        *scratch = (ASS_ScratchBuffer) {0};
         void *buffer = ass_aligned_alloc(SCRATCH_BUFFER_ALIGNMENT, capacity, false);
         if (!buffer)
             return NULL;
-        ass_aligned_free(scratch->buffer);
         scratch->buffer = buffer;
         scratch->capacity = capacity;
     }

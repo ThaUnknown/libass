@@ -104,6 +104,9 @@ static inline bool ass_string_equal(ASS_StringView str1, ASS_StringView str2)
     return str1.len == str2.len && !memcmp(str1.str, str2.str, str1.len);
 }
 
+// A larger scratch buffer is freed after the frame
+#define SCRATCH_BUFFER_MAX_SIZE (1024 * 1024)
+
 void *ass_aligned_alloc(size_t alignment, size_t size, bool zero);
 void ass_aligned_free(void *ptr);
 
